@@ -86,18 +86,29 @@ security reduces to hash-function hardness, the same assumption this
 codebase already relies on everywhere (SHA-256 for the chain itself). For a
 root-of-trust component meant to hold up for years, the better-understood,
 more conservative assumption is worth more than SLH-DSA's worse
-performance. That worse performance — SLH-DSA signatures run 7–50KB
-depending on parameter set, against ML-DSA-65's ~3.3KB — does not cost
-anything here: a signature is written once per sealed batch (≤256 records,
-at most once a second by default, `WriterOptions::default`), to a log file,
-not a latency-sensitive path. This is close to the best possible fit for
-SLH-DSA's size-for-conservatism trade.
+performance on two axes: signature **size** and signing **latency**. These
+need to be judged separately, and only one of them turned out to be free.
 
-Parameter set: **SLH-DSA-SHA2-128s** (small signature variant of the
-128-bit security level; "s" trades slower signing for a smaller signature,
-which is the right trade for a write-once log). Exact size TBD against the
-chosen crate's own output (§4.5 prototype step confirms it before this
-lands in `rk-audit`).
+- **Size** really is free here: SLH-DSA signatures run 7–17KB for the
+  128-bit parameter sets (measured, see below), against ML-DSA-65's
+  ~3.3KB. A signature is written once per sealed batch (≤256 records, at
+  most once a second by default, `WriterOptions::default`), to a log file.
+  17KB written once a second is nothing.
+- **Signing latency is not free, and the first draft of this section
+  wrongly assumed it was.** §4.5 measured the two 128-bit parameter sets
+  directly against the real crate rather than reasoning about them: the
+  small/slow variant, SLH-DSA-SHA2-**128s**, signs in ~654ms; the
+  fast/bigger variant, SLH-DSA-SHA2-**128f**, signs in ~29ms (both verify
+  in under 2ms either way; sizes 7856B vs 17088B). `rk-sensor` calls
+  `Writer::seal()` **synchronously on the same thread that decodes every
+  kernel event** (`rk-sensor/src/observe.rs`, `Observer::write` →
+  `w.append`, inline, no queue in between) — a 654ms stall on that thread
+  at every batch seal would risk exactly the ring-buffer/channel
+  backpressure Phase 9 promises never happens. 29ms, inline, on a path that
+  already does JSON serialisation and a SHA-256 hash per batch, is
+  tolerable. So: **SLH-DSA-SHA2-128f**, chosen specifically so hybrid
+  signing can stay synchronous and the existing "one seal, one trailer
+  line" model does not need to change.
 
 **Hybrid, not a swap.** Every hybrid batch carries both an Ed25519 and an
 SLH-DSA signature over the same hash; both must verify. Ed25519 is mature
@@ -116,7 +127,7 @@ protection, never subtract it.
 {"rk_batch":{
   "seq": 12, "records": 2, "prev": "<hex>", "hash": "<hex>",
   "sig": "<hex, 64B Ed25519>", "key_id": "..",
-  "alg": "ed25519+slh-dsa-sha2-128s",
+  "alg": "ed25519+slh-dsa-sha2-128f",
   "pqc_sig": "<hex, variable length>", "pqc_key_id": "..",
   "v": 3
 }}
@@ -133,7 +144,7 @@ alg, records)` folds `alg` into the hash input (same reasoning as `v1` →
 `v2` folding in the record count: a field that is not part of the hash
 can be edited without invalidating the signature over the rest). This
 means a `v3` trailer cannot be quietly relabelled from
-`"ed25519+slh-dsa-sha2-128s"` to a weaker or absent algorithm without
+`"ed25519+slh-dsa-sha2-128f"` to a weaker or absent algorithm without
 breaking `hash` and failing verification, independent of the segment-level
 check in §4.3.
 
@@ -193,12 +204,27 @@ CLI, following the existing `--audit-dir off|VALUE|default` convention
 ### 4.5 Sequencing
 
 1. **This design note**, reviewed (§8) before any code.
-2. **Crate validation in isolation**: a throwaway sign/verify round-trip
-   against the official FIPS 205 test vectors, before `slh-dsa` touches
-   `rk-audit` at all — confirms the crate's wire format actually matches the
-   final standard (its docs are ambiguous between the final standard and an
-   earlier draft across versions; §8 decision 3) and settles the exact
-   parameter-set name/signature size for §4.1 before it is load-bearing.
+2. **Crate validation in isolation** (done, 2026-12-03, before `slh-dsa`
+   touched `rk-audit` at all): `cargo add slh-dsa` resolves to `0.1.0` (not
+   the `0.2.0-rc.2` seen during research), whose own README/changelog
+   confirm it targets "FIPS 205 Final" (migrated off the Initial Public
+   Draft in this exact release) — resolves §8 decision 3's conformance
+   question in `slh-dsa`'s favour. Ran the crate's own bundled ACVP test
+   suite (`tests/acvp_keygen.rs`, `acvp_sig.rs`, `acvp_ver.rs`, real NIST
+   vectors, 8.8MB, all 12 FIPS 205 parameter sets) against this project's
+   Rust 1.98: all pass. One real fragility found and worth recording: with
+   no lockfile, `cargo` resolves the crate's `signature` dependency to a
+   newer pre-release (`2.3.0-pre.7`) that breaks the crate's own code
+   (`CryptoRngCore` renamed) — pinning to `2.3.0-pre.4`, what `slh-dsa`
+   0.1.0 actually declares, fixes it. Confirms this is a live, not
+   hypothetical, instance of "pre-1.0, still moving."
+
+   This step also caught the §4.1 latency mistake: direct measurement
+   (sign/verify timing, both 128-bit parameter sets) showed the
+   originally-proposed SLH-DSA-SHA2-128s would have stalled
+   `rk-sensor`'s synchronous event-processing thread for ~654ms per batch
+   seal. Corrected to SLH-DSA-SHA2-128f (~29ms) before any of this reached
+   `rk-audit` — exactly what this validation step was for.
 3. **`rk-audit` changes**: `AuditKey`, `Trailer`/`SegmentHeader`,
    `sign_batch`/`trailer_hash`/`verify`/`Expect` as above. Every existing
    test in `chain.rs` passes unmodified.
@@ -249,28 +275,32 @@ New criteria join `tests/traceability.toml` under phase 17.
 
 ## 8. Decisions requested from the reviewer
 
-1. **SLH-DSA-SHA2-128s, hybrid with Ed25519 (never a replacement).**
-   Recommended: §4.1's reasoning — hash-based assumption over lattice,
-   batch cadence absorbs the larger signature for free, hybrid means a flaw
-   in the new crate cannot by itself defeat the log. The alternative,
-   ML-DSA-65, is smaller and faster but rests on exactly the primitive
-   family that just had a structural (if impractical) attack published
-   against it.
+1. **SLH-DSA-SHA2-128f, hybrid with Ed25519 (never a replacement).**
+   Approved 2026-12-03, amended from the originally-proposed 128s variant
+   after §4.5's measurement showed 128s's ~654ms signing time would stall
+   `rk-sensor`'s synchronous event thread; 128f signs in ~29ms. Recommended:
+   §4.1's reasoning — hash-based assumption over lattice, hybrid means a
+   flaw in the new crate cannot by itself defeat the log, and 128f keeps
+   signing cheap enough to stay on the existing synchronous path with no
+   architecture change. The alternative, ML-DSA-65, is smaller and faster
+   still but rests on exactly the primitive family that just had a
+   structural (if impractical) attack published against it.
 2. **Opt-in by CLI flag, default off.** Recommended: consistent with how
    this project always lands new enforcement behind an explicit switch
    (AUDIT before ENFORCE elsewhere) and with the "no urgency, deliberate
    hardening" framing in §1. The alternative is defaulting it on once this
    phase ships, which would commit every fresh install to a pre-1.0,
    unaudited crate's behaviour immediately.
-3. **Crate: RustCrypto's `slh-dsa`, pending the §4.5 step-2 test-vector
-   check.** Recommended with a caveat: it is the natural RustCrypto-family
-   choice (matching `ed25519-dalek`'s provenance), but its latest release is
-   an `0.2.0-rc.2` and its documentation is inconsistent about whether it
-   targets the final FIPS 205 or an earlier draft. The step-2 validation
-   against official test vectors is the gate; if it fails, the
-   non-RustCrypto `fips205` crate (claims final-standard conformance,
-   longer release history) is the fallback, and this decision is revisited
-   before step 3 starts.
+3. **Crate: RustCrypto's `slh-dsa 0.1.0`.** Settled 2026-12-03: `cargo add`
+   resolves to `0.1.0`, not the `0.2.0-rc.2` seen during research (that is a
+   separate, newer, still-prerelease line); `0.1.0`'s own changelog confirms
+   it migrated from the FIPS 205 Initial Public Draft to the final standard,
+   and its bundled ACVP test suite (real NIST vectors, all 12 parameter
+   sets) passes. Pin `signature = "=2.3.0-pre.4"` in `rk-audit/Cargo.toml`
+   (exact, not a caret range): a fresh resolve otherwise picks
+   `2.3.0-pre.7`, which breaks `slh-dsa`'s own code
+   (`CryptoRngCore`/`CryptoRng` rename) — a concrete instance of the
+   pre-1.0 fragility this decision already expected in the abstract.
 4. **`<audit-key>.pqc` as the new key's path, not a combined key file.**
    Recommended: keeps the existing Ed25519 key, its tests, and anyone
    already depending on `/var/lib/rk/audit.key`'s exact format completely
