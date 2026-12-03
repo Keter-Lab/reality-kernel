@@ -28,6 +28,12 @@ aya = "0.16"
 clap = { version = "4", features = ["derive", "env"] }
 hex = "0.4"
 ed25519-dalek = { version = "3", features = ["rand_core", "zeroize"] }
+slh-dsa = { version = "0.1", default-features = false, features = ["alloc"] }
+# Exact, not a caret range: slh-dsa 0.1.0 was written against this pre-release
+# and a fresh resolve otherwise picks a newer, API-incompatible one
+# (docs/design/phase-17.md §4.5/§8 decision 3).
+signature = "=2.3.0-pre.4"
+rand_core = "0.6"
 sha2 = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

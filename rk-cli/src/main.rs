@@ -122,6 +122,12 @@ enum AuditCommands {
         /// rotation; without it a change of key fails
         #[arg(long)]
         pubkey: Vec<String>,
+        /// Require this PQC signing key for hybrid-mode segments (phase 17
+        /// §4.4): hex, or a file holding it (e.g.
+        /// /var/lib/rk/audit.key.pqc.pub). Repeat it to accept a PQC key
+        /// rotation. A log with no hybrid segments is unaffected
+        #[arg(long)]
+        pqc_pubkey: Vec<String>,
         /// Require the chain to pass through this head, recorded earlier
         /// from the sensor's metrics: SEQ:HASH, with SEQ from
         /// rk_audit_head_seq and HASH the head_hash label of rk_audit_info
@@ -263,11 +269,19 @@ fn main() -> ExitCode {
                 AuditCommands::Verify {
                     dir,
                     pubkey,
+                    pqc_pubkey,
                     head,
                     allow_pruned,
                     json,
                 },
-        } => match run_audit_verify(&dir, &pubkey, head.as_deref(), allow_pruned, json) {
+        } => match run_audit_verify(
+            &dir,
+            &pubkey,
+            &pqc_pubkey,
+            head.as_deref(),
+            allow_pruned,
+            json,
+        ) {
             Ok(true) => ExitCode::SUCCESS,
             Ok(false) => ExitCode::from(2),
             Err(e) => {
@@ -408,9 +422,21 @@ pub(crate) fn read_public_key(p: &str) -> Result<[u8; 32]> {
     rk_audit::key::parse_public_key(&text)
 }
 
+/// A PQC audit public key given as hex, or as a file holding it (phase 17
+/// §4.4): same convention as [`read_public_key`], but variable length.
+pub(crate) fn read_pqc_public_key(p: &str) -> Result<Vec<u8>> {
+    let text = if Path::new(p).is_file() {
+        fs::read_to_string(p).with_context(|| format!("read {p}"))?
+    } else {
+        p.to_string()
+    };
+    rk_audit::key::parse_hex(&text)
+}
+
 fn run_audit_verify(
     dir: &Path,
     pubkeys: &[String],
+    pqc_pubkeys: &[String],
     head: Option<&str>,
     allow_pruned: bool,
     json: bool,
@@ -420,6 +446,11 @@ fn run_audit_verify(
             .iter()
             .map(String::as_str)
             .map(read_public_key)
+            .collect::<Result<_>>()?,
+        pqc_keys: pqc_pubkeys
+            .iter()
+            .map(String::as_str)
+            .map(read_pqc_public_key)
             .collect::<Result<_>>()?,
         head: head
             .map(rk_audit::chain::Head::parse)

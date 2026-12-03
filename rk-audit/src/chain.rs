@@ -35,8 +35,12 @@ use crate::key::{self, AuditKey};
 
 const DOMAIN: &[u8] = b"rk-audit-v1";
 const DOMAIN_V2: &[u8] = b"rk-audit-v2";
-/// Trailer version this writer produces.
+const DOMAIN_V3: &[u8] = b"rk-audit-v3";
+/// Trailer version this writer produces when not in hybrid mode.
 const TRAILER_V2: u8 = 2;
+/// Trailer version this writer produces in hybrid mode (phase 17): a second,
+/// PQC signature over the same hash, with the algorithm folded into it.
+const TRAILER_V3: u8 = 3;
 
 /// Hash of the chain position before the first batch.
 pub const GENESIS: [u8; 32] = [0; 32];
@@ -51,7 +55,7 @@ pub fn batch_hash(prev: &[u8; 32], seq: u64, records: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// The hash of a batch in the current form: the record count is signed too.
+/// The hash of a batch in the previous form: the record count is signed too.
 pub fn batch_hash_v2(prev: &[u8; 32], seq: u64, count: u64, records: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(DOMAIN_V2);
@@ -62,14 +66,35 @@ pub fn batch_hash_v2(prev: &[u8; 32], seq: u64, count: u64, records: &[u8]) -> [
     h.finalize().into()
 }
 
+/// The hash of a batch in the current, hybrid-capable form: the algorithm
+/// tag is signed too (phase 17 §4.2), so it cannot be quietly relabelled
+/// (to a weaker or absent algorithm) without invalidating every signature
+/// over this hash.
+pub fn batch_hash_v3(prev: &[u8; 32], seq: u64, count: u64, alg: &str, records: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(DOMAIN_V3);
+    h.update(prev);
+    h.update(seq.to_be_bytes());
+    h.update(count.to_be_bytes());
+    h.update((alg.len() as u64).to_be_bytes());
+    h.update(alg.as_bytes());
+    h.update(records);
+    h.finalize().into()
+}
+
 /// The hash `t`'s signature must be over, for the batch `records` after
-/// `prev`. `None` for a trailer no writer produces: an unknown version, or a
+/// `prev`. `None` for a trailer no writer produces: an unknown version, a
 /// current-form trailer marked `recovered` (only rk 0.2 wrote that marker, and
-/// outside its hash, so on a current trailer it was added by someone else).
+/// outside its hash, so on a current trailer it was added by someone else),
+/// or a `v3` trailer missing its algorithm tag.
 fn trailer_hash(prev: &[u8; 32], t: &Trailer, records: &[u8]) -> Option<[u8; 32]> {
     match t.v {
         0 => Some(batch_hash(prev, t.seq, records)),
         TRAILER_V2 if !t.recovered => Some(batch_hash_v2(prev, t.seq, t.records, records)),
+        TRAILER_V3 if !t.recovered => {
+            let alg = t.alg.as_deref()?;
+            Some(batch_hash_v3(prev, t.seq, t.records, alg, records))
+        }
         _ => None,
     }
 }
@@ -80,6 +105,14 @@ pub struct SegmentHeader {
     pub prev: String,
     pub key_id: String,
     pub public_key: String,
+    /// Present only when this writer ran with a PQC key loaded (phase 17
+    /// §4.3): every batch in this segment must then be `v3` with a
+    /// verifying `pqc_sig` under this key. Absent, the segment verifies
+    /// exactly as it did before phase 17.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pqc_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pqc_public_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,9 +130,21 @@ pub struct Trailer {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recovered: bool,
     /// Form of the hash: absent (0) for rk 0.2's, [`TRAILER_V2`] for the
-    /// current one, which also signs the record count.
+    /// one after it (also signs the record count), [`TRAILER_V3`] for the
+    /// hybrid-capable current one (also signs `alg`, phase 17 §4.2).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub v: u8,
+    /// `v3` only: the algorithm tag, e.g. `"ed25519+slh-dsa-sha2-128f"`
+    /// (`key::PQC_ALG_NAME`). Part of the hash, so it cannot be relabelled
+    /// without invalidating every signature over it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alg: Option<String>,
+    /// `v3` only: the PQC signature over the same `hash` as `sig`, hex,
+    /// variable length (unlike `sig`, which is always 64-byte Ed25519).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pqc_sig: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pqc_key_id: Option<String>,
 }
 
 fn is_zero(v: &u8) -> bool {
@@ -310,6 +355,12 @@ impl Writer {
         self.key.public_key()
     }
 
+    /// `Some` once this writer's key has a PQC keypair attached: hybrid mode
+    /// is on for every batch it seals (phase 17 §4.1).
+    pub fn pqc_key_id(&self) -> Option<String> {
+        self.key.pqc_key_id()
+    }
+
     /// Appends one record (a JSON object without control keys).
     pub fn append(&mut self, record: &serde_json::Value) -> Result<()> {
         let mut line = serde_json::to_vec(record)?;
@@ -375,17 +426,45 @@ fn control_line(c: &Control) -> Result<Vec<u8>> {
     Ok(line)
 }
 
+/// Signs the batch `records` after `head`. `v3` (hybrid) whenever `key` has
+/// a PQC key attached; `v2` otherwise, byte-identical to a pre-phase-17
+/// trailer.
 fn sign_batch(key: &AuditKey, head: Head, records: &[u8], count: u64) -> Trailer {
-    let hash = batch_hash_v2(&head.hash, head.next_seq, count, records);
-    Trailer {
-        seq: head.next_seq,
-        records: count,
-        prev: hex::encode(head.hash),
-        hash: hex::encode(hash),
-        sig: hex::encode(key.sign(&hash)),
-        key_id: key.key_id(),
-        recovered: false,
-        v: TRAILER_V2,
+    match key.pqc_public_key() {
+        None => {
+            let hash = batch_hash_v2(&head.hash, head.next_seq, count, records);
+            Trailer {
+                seq: head.next_seq,
+                records: count,
+                prev: hex::encode(head.hash),
+                hash: hex::encode(hash),
+                sig: hex::encode(key.sign(&hash)),
+                key_id: key.key_id(),
+                recovered: false,
+                v: TRAILER_V2,
+                alg: None,
+                pqc_sig: None,
+                pqc_key_id: None,
+            }
+        }
+        Some(_) => {
+            let hash = batch_hash_v3(&head.hash, head.next_seq, count, key::PQC_ALG_NAME, records);
+            Trailer {
+                seq: head.next_seq,
+                records: count,
+                prev: hex::encode(head.hash),
+                hash: hex::encode(hash),
+                sig: hex::encode(key.sign(&hash)),
+                key_id: key.key_id(),
+                recovered: false,
+                v: TRAILER_V3,
+                alg: Some(key::PQC_ALG_NAME.to_string()),
+                pqc_sig: Some(hex::encode(
+                    key.pqc_sign(&hash).expect("pqc_public_key is Some"),
+                )),
+                pqc_key_id: key.pqc_key_id(),
+            }
+        }
     }
 }
 
@@ -407,6 +486,8 @@ fn start_segment(dir: &Path, key: &AuditKey, head: Head) -> Result<(BufWriter<Fi
         prev: hex::encode(head.hash),
         key_id: key.key_id(),
         public_key: hex::encode(key.public_key()),
+        pqc_key_id: key.pqc_key_id(),
+        pqc_public_key: key.pqc_public_key().map(hex::encode),
     }))?;
     out.write_all(&header)?;
     out.flush()?;
@@ -442,6 +523,7 @@ fn recover(path: &Path, discarded: &mut Vec<Discarded>) -> Result<Option<Head>> 
     }
     let mut head: Option<Head> = None;
     let mut key: Option<[u8; 32]> = None;
+    let mut pqc_key: Option<Vec<u8>> = None;
     // Bytes up to the end of the last trusted header or batch, and the
     // complete lines after it.
     let mut sealed_end = 0usize;
@@ -462,6 +544,12 @@ fn recover(path: &Path, discarded: &mut Vec<Discarded>) -> Result<Option<Head>> 
                 let prev = hex32(&h.prev).context("segment header: bad prev")?;
                 let pk = key::parse_public_key(&h.public_key)
                     .context("segment header: bad public key")?;
+                let pqc_pk = match &h.pqc_public_key {
+                    Some(hexed) => {
+                        Some(key::parse_hex(hexed).context("segment header: bad PQC public key")?)
+                    }
+                    None => None,
+                };
                 if path.file_name() != Some(std::ffi::OsStr::new(&segment_name(h.seq))) {
                     bail!(
                         "{}: its header names batch {}; refusing to guess the chain position",
@@ -474,6 +562,7 @@ fn recover(path: &Path, discarded: &mut Vec<Discarded>) -> Result<Option<Head>> 
                     hash: prev,
                 });
                 key = Some(pk);
+                pqc_key = pqc_pk;
                 sealed_end = offset;
             }
             (Line::Batch(t), Some(hd)) => {
@@ -485,7 +574,18 @@ fn recover(path: &Path, discarded: &mut Vec<Discarded>) -> Result<Option<Head>> 
                     (Some(k), Some(sig)) => key::verify(&k, &computed, &sig),
                     _ => false,
                 };
+                // Hybrid is a segment-level, not a per-batch, choice (phase
+                // 17 §4.3): a `v3` trailer outside a pqc-declared segment,
+                // or any other trailer inside one, is as forged as a bad
+                // Ed25519 signature.
+                let pqc_signed = match (&pqc_key, t.v == TRAILER_V3, &t.pqc_sig) {
+                    (Some(pk), true, Some(sig_hex)) => key::parse_hex(sig_hex)
+                        .is_ok_and(|sig| key::pqc_verify(pk, &computed, &sig)),
+                    (None, false, None) => true,
+                    _ => false,
+                };
                 if !signed
+                    || !pqc_signed
                     || t.seq != hd.next_seq
                     || hex32(&t.prev) != Some(hd.hash)
                     || t.records != pending_records
@@ -638,6 +738,10 @@ pub struct Expect {
     /// rotation). Empty: the key named by the first segment present is
     /// taken on trust, and any later change of key is a problem.
     pub keys: Vec<[u8; 32]>,
+    /// PQC keys the segments may be signed by, across a PQC key rotation
+    /// (phase 17 §4.3), mirroring `keys`. Empty: the PQC key named by the
+    /// first hybrid segment present is taken on trust, same as `keys`.
+    pub pqc_keys: Vec<Vec<u8>>,
     /// A chain head recorded earlier (the sensor exports it in its metrics):
     /// the chain must pass through it, so removing the newest batches, or
     /// rewriting the chain up to it, fails.
@@ -757,6 +861,7 @@ pub fn verify_segments_with(segments: &[(String, Vec<u8>)], expect: &Expect) -> 
     // Chain position after the last batch; None before the first header.
     let mut head: Option<Head> = None;
     let mut last_key: Option<[u8; 32]> = None;
+    let mut last_pqc_key: Option<Vec<u8>> = None;
     let mut anchor_seen: Option<bool> = None;
 
     for (index, (name, data)) in segments.iter().enumerate() {
@@ -770,6 +875,7 @@ pub fn verify_segments_with(segments: &[(String, Vec<u8>)], expect: &Expect) -> 
             })
         };
         let mut key: Option<[u8; 32]> = None;
+        let mut pqc_key: Option<Vec<u8>> = None;
         let mut pending: Vec<u8> = Vec::new();
         let mut pending_records = 0u64;
         let mut pending_from = 0usize;
@@ -848,6 +954,65 @@ pub fn verify_segments_with(segments: &[(String, Vec<u8>)], expect: &Expect) -> 
                     }
                     key = Some(pk);
                     last_key = Some(pk);
+
+                    // Hybrid mode, like the Ed25519 key itself, is named by
+                    // the segment header (phase 17 §4.3): present here, it
+                    // is pinned or tracked for rotation exactly like `pk`.
+                    match &h.pqc_public_key {
+                        Some(hexed) => match key::parse_hex(hexed) {
+                            Ok(pqc_pk) => {
+                                if !expect.pqc_keys.is_empty() {
+                                    if !expect.pqc_keys.contains(&pqc_pk) {
+                                        problem(
+                                            &mut r,
+                                            lineno,
+                                            Some(h.seq),
+                                            format!(
+                                                "signed by PQC key {}, not a pinned key",
+                                                key::key_id_bytes(&pqc_pk)
+                                            ),
+                                        );
+                                    }
+                                } else if let Some(before) =
+                                    last_pqc_key.as_ref().filter(|k| **k != pqc_pk)
+                                {
+                                    problem(
+                                        &mut r,
+                                        lineno,
+                                        Some(h.seq),
+                                        format!(
+                                            "PQC signing key changed from {} to {}: pin every \
+                                             legitimate key to accept a rotation",
+                                            key::key_id_bytes(before),
+                                            key::key_id_bytes(&pqc_pk)
+                                        ),
+                                    );
+                                }
+                                last_pqc_key = Some(pqc_pk.clone());
+                                pqc_key = Some(pqc_pk);
+                            }
+                            Err(_) => problem(
+                                &mut r,
+                                lineno,
+                                Some(h.seq),
+                                "malformed segment header: bad PQC public key".into(),
+                            ),
+                        },
+                        None => {
+                            if last_pqc_key.is_some() && expect.pqc_keys.is_empty() {
+                                problem(
+                                    &mut r,
+                                    lineno,
+                                    Some(h.seq),
+                                    "PQC signing key removed: pin every legitimate key to \
+                                     accept a rotation"
+                                        .into(),
+                                );
+                            }
+                            last_pqc_key = None;
+                        }
+                    }
+
                     match head {
                         None => {
                             r.first_seq = Some(h.seq);
@@ -950,6 +1115,32 @@ pub fn verify_segments_with(segments: &[(String, Vec<u8>)], expect: &Expect) -> 
                     };
                     if !signed {
                         bad.push("signature does not verify".into());
+                    }
+                    // Hybrid is a segment-level choice (phase 17 §4.3): a
+                    // `v3` trailer outside a pqc-declared segment, or any
+                    // other trailer inside one, is as bad as a failed
+                    // Ed25519 signature — never a silent fallback to
+                    // "the classical signature alone was enough."
+                    match (&pqc_key, t.v == TRAILER_V3, &t.pqc_sig, stated) {
+                        (Some(pk), true, Some(sig_hex), Some(h)) => {
+                            let ok = key::parse_hex(sig_hex)
+                                .is_ok_and(|sig| key::pqc_verify(pk, &h, &sig));
+                            if !ok {
+                                bad.push("PQC signature does not verify".into());
+                            }
+                        }
+                        (Some(_), _, _, _) => {
+                            bad.push(
+                                "segment requires a PQC signature, this batch has none".into(),
+                            );
+                        }
+                        (None, true, _, _) => {
+                            bad.push(
+                                "batch carries a PQC signature outside a PQC-declared segment"
+                                    .into(),
+                            );
+                        }
+                        (None, false, _, _) => {}
                     }
                     if bad.is_empty() {
                         r.batches += 1;
@@ -1571,6 +1762,222 @@ mod tests {
         let mut downgraded = segs.clone();
         edit(&mut downgraded, ",\"v\":2", "");
         assert!(!verify_segments(&downgraded, None).ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Writes `n` records, in hybrid mode, in batches of three, then seals.
+    fn write_hybrid(dir: &Path, n: usize, pqc_key_path: &Path) -> Writer {
+        let mut key = AuditKey::from_seed([5; 32]);
+        key.load_or_create_pqc(pqc_key_path).unwrap();
+        let mut w = Writer::open(dir, key, opts()).unwrap();
+        for i in 0..n {
+            w.append(&json!({"class_uid": 4001, "n": i})).unwrap();
+        }
+        w.seal().unwrap();
+        w
+    }
+
+    #[test]
+    fn hybrid_batch_verifies() {
+        let dir = tempdir("hybrid-ok");
+        let pqc_path = dir.join("pqc.key");
+        let w = write_hybrid(&dir, 6, &pqc_path);
+        let pk = w.public_key();
+        let pqc_pk = w.key.pqc_public_key().unwrap();
+        drop(w);
+        let r = verify_dir_with(
+            &dir,
+            &Expect {
+                keys: vec![pk],
+                pqc_keys: vec![pqc_pk],
+                ..Expect::default()
+            },
+        )
+        .unwrap();
+        assert!(r.ok(), "{:?}", r.problems);
+        assert_eq!((r.batches, r.records), (2, 6));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hybrid_rejects_missing_pqc_signature() {
+        let dir = tempdir("hybrid-missing-pqc");
+        let pqc_path = dir.join("pqc.key");
+        drop(write_hybrid(&dir, 3, &pqc_path));
+        let mut segs = load(&dir);
+        let text = String::from_utf8(segs[0].1.clone()).unwrap();
+        // Remove the leading comma too, or the object is left with a
+        // dangling `,,` where the field used to be.
+        let start = text.find(",\"pqc_sig\":\"").unwrap();
+        let value_start = start + ",\"pqc_sig\":\"".len();
+        let end = text[value_start..].find('"').unwrap() + value_start;
+        let stripped = format!("{}{}", &text[..start], &text[end + 1..]);
+        assert!(!stripped.contains("pqc_sig"), "removal failed");
+        segs[0].1 = stripped.into_bytes();
+        let r = verify_segments(&segs, None);
+        assert!(!r.ok());
+        assert!(
+            r.problems
+                .iter()
+                .any(|p| p.what.contains("PQC signature, this batch has none")),
+            "{:?}",
+            r.problems
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hybrid_rejects_tampered_pqc_signature() {
+        let dir = tempdir("hybrid-tamper-pqc");
+        let pqc_path = dir.join("pqc.key");
+        drop(write_hybrid(&dir, 3, &pqc_path));
+        let mut segs = load(&dir);
+        let text = String::from_utf8(segs[0].1.clone()).unwrap();
+        let at = text.find("\"pqc_sig\":\"").unwrap() + "\"pqc_sig\":\"".len();
+        let flipped = if &text[at..at + 1] == "0" { "1" } else { "0" };
+        segs[0].1 = format!("{}{}{}", &text[..at], flipped, &text[at + 1..]).into_bytes();
+        let r = verify_segments(&segs, None);
+        assert!(!r.ok());
+        assert!(
+            r.problems
+                .iter()
+                .any(|p| p.what.contains("PQC signature does not verify")),
+            "{:?}",
+            r.problems
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Hybrid is AND, not OR: a valid PQC signature does not rescue a batch
+    /// whose Ed25519 signature was tampered.
+    #[test]
+    fn hybrid_rejects_tampered_classical_signature() {
+        let dir = tempdir("hybrid-tamper-classical");
+        let pqc_path = dir.join("pqc.key");
+        drop(write_hybrid(&dir, 3, &pqc_path));
+        let mut segs = load(&dir);
+        let text = String::from_utf8(segs[0].1.clone()).unwrap();
+        let at = text.find("\"sig\":\"").unwrap() + "\"sig\":\"".len();
+        let flipped = if &text[at..at + 1] == "0" { "1" } else { "0" };
+        segs[0].1 = format!("{}{}{}", &text[..at], flipped, &text[at + 1..]).into_bytes();
+        let r = verify_segments(&segs, None);
+        assert!(!r.ok());
+        assert!(
+            r.problems
+                .iter()
+                .any(|p| p.what.contains("signature does not verify")),
+            "{:?}",
+            r.problems
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hybrid_rejects_relabelled_algorithm() {
+        let dir = tempdir("hybrid-relabel");
+        let pqc_path = dir.join("pqc.key");
+        drop(write_hybrid(&dir, 3, &pqc_path));
+        let mut segs = load(&dir);
+        edit(
+            &mut segs,
+            "ed25519+slh-dsa-sha2-128f",
+            "ed25519+slh-dsa-sha2-999x",
+        );
+        let r = verify_segments(&segs, None);
+        assert!(!r.ok());
+        assert!(
+            r.problems
+                .iter()
+                .any(|p| p.what.contains("does not match its hash")),
+            "{:?}",
+            r.problems
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hybrid_batch_outside_declared_segment_is_rejected() {
+        // A segment whose header never declared a PQC key (a plain,
+        // non-hybrid writer) gets a second batch hand-forged in `v3`,
+        // hybrid-signed form spliced on after the real batch 0. No real
+        // writer produces this (a hybrid key always starts its own
+        // segment, header and all); the verifier must reject it rather
+        // than silently trust the Ed25519 signature alone.
+        let dir = tempdir("hybrid-undeclared");
+        drop(write(&dir, 3)); // plain key, seals real batch 0 (seq 0 -> 1)
+        let mut segs = load(&dir);
+
+        let pqc_path = dir.join("pqc.key");
+        let mut hybrid_key = AuditKey::from_seed([5; 32]);
+        hybrid_key.load_or_create_pqc(&pqc_path).unwrap();
+        let text = String::from_utf8(segs[0].1.clone()).unwrap();
+        let last: Trailer = match classify(text.lines().next_back().unwrap().as_bytes()) {
+            Line::Batch(t) => t,
+            _ => panic!("no trailer"),
+        };
+        let head = Head {
+            next_seq: last.seq + 1,
+            hash: hex32(&last.hash).unwrap(),
+        };
+        let forged = b"{\"class_uid\":4001,\"n\":\"spliced\"}\n".to_vec();
+        let t = sign_batch(&hybrid_key, head, &forged, 1);
+        let mut data = segs[0].1.clone();
+        data.extend_from_slice(&forged);
+        data.extend_from_slice(&control_line(&Control::Batch(t)).unwrap());
+        segs[0].1 = data;
+
+        let r = verify_segments(&segs, None);
+        assert!(!r.ok());
+        assert!(
+            r.problems.iter().any(|p| p
+                .what
+                .contains("PQC signature outside a PQC-declared segment")),
+            "{:?}",
+            r.problems
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pqc_key_rotation_fails_unless_both_keys_are_pinned() {
+        let dir = tempdir("pqc-keychange");
+        let pqc_path_a = dir.join("pqc-a.key");
+        let pqc_path_b = dir.join("pqc-b.key");
+        let first = write_hybrid(&dir, 3, &pqc_path_a);
+        let old_pqc = first.key.pqc_public_key().unwrap();
+        let pk = first.public_key();
+        drop(first);
+
+        let mut key = AuditKey::from_seed([5; 32]);
+        key.load_or_create_pqc(&pqc_path_b).unwrap();
+        let new_pqc = key.pqc_public_key().unwrap();
+        assert_ne!(old_pqc, new_pqc, "fresh key, must differ");
+        let mut w = Writer::open(&dir, key, opts()).unwrap();
+        w.append(&json!({"class_uid": 4001, "n": "rotated"}))
+            .unwrap();
+        drop(w);
+
+        let r = verify_dir_with(
+            &dir,
+            &Expect {
+                keys: vec![pk],
+                ..Expect::default()
+            },
+        )
+        .unwrap();
+        assert!(!r.ok());
+        assert!(r
+            .problems
+            .iter()
+            .any(|p| p.what.contains("PQC signing key changed")));
+
+        let rotated = Expect {
+            keys: vec![pk],
+            pqc_keys: vec![old_pqc, new_pqc],
+            ..Expect::default()
+        };
+        let r = verify_dir_with(&dir, &rotated).unwrap();
+        assert!(r.ok(), "{:?}", r.problems);
         let _ = fs::remove_dir_all(&dir);
     }
 }
