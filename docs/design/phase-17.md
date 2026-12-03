@@ -225,10 +225,21 @@ CLI, following the existing `--audit-dir off|VALUE|default` convention
    `rk-sensor`'s synchronous event-processing thread for ~654ms per batch
    seal. Corrected to SLH-DSA-SHA2-128f (~29ms) before any of this reached
    `rk-audit` — exactly what this validation step was for.
-3. **`rk-audit` changes**: `AuditKey`, `Trailer`/`SegmentHeader`,
-   `sign_batch`/`trailer_hash`/`verify`/`Expect` as above. Every existing
-   test in `chain.rs` passes unmodified.
-4. **Wiring**: `rk-sensor` CLI flag, `rk-cli` `--pqc-pubkey`, metrics label.
+3. **`rk-audit` changes** (done, 2026-12-03): `AuditKey`, `Trailer`/
+   `SegmentHeader`, `sign_batch`/`trailer_hash`/`verify`/`Expect` as above.
+   Every pre-phase-17 test in `chain.rs` and `key.rs` passes unmodified (40
+   tests total, including 8 new hybrid-specific ones covering every
+   acceptance criterion in §6). `cargo clippy -p rk-audit --all-targets`
+   and `cargo fmt -p rk-audit --check` both clean.
+4. **Wiring** (done, 2026-12-03): `rk-sensor --audit-pqc-key FILE|off`,
+   `rk-cli`'s `rk audit verify --pqc-pubkey`, the `rk_audit_info` metrics
+   label. `rk-cli` (and `rk-audit`) verified the same way, locally
+   (`cargo build/test/clippy/fmt -p rk-cli`, all clean; `rk-cli` needs no
+   BPF toolchain). `rk-sensor` itself needs `libclang` for `rk-ebpf-common`'s
+   bindgen, not available in this environment — verified by careful review
+   and a clean `cargo fmt --check` (valid syntax) instead of a full local
+   build; real CI (which has the full toolchain) is this file's first
+   actual compile.
 
 ## 5. ABI and compatibility
 
