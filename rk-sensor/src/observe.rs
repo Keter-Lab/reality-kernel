@@ -120,6 +120,7 @@ impl Observer {
                 AuditInfo {
                     key_id: w.key_id(),
                     head_hash: hex::encode(head.hash),
+                    pqc_key_id: w.pqc_key_id().unwrap_or_default(),
                 },
             );
         }

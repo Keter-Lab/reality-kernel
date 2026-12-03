@@ -355,6 +355,12 @@ impl Writer {
         self.key.public_key()
     }
 
+    /// `Some` once this writer's key has a PQC keypair attached: hybrid mode
+    /// is on for every batch it seals (phase 17 §4.1).
+    pub fn pqc_key_id(&self) -> Option<String> {
+        self.key.pqc_key_id()
+    }
+
     /// Appends one record (a JSON object without control keys).
     pub fn append(&mut self, record: &serde_json::Value) -> Result<()> {
         let mut line = serde_json::to_vec(record)?;
