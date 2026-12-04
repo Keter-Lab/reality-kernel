@@ -4,7 +4,8 @@ Every enforced deny, audit-would-deny and self-protection decision the
 kernel makes for a governed workload is written to a local, tamper-evident
 audit log as an [OCSF 1.9.0](https://schema.ocsf.io/1.9.0/) record. This
 page is the schema and format reference. Design:
-[docs/design/phase-9.md](design/phase-9.md).
+[docs/design/phase-9.md](design/phase-9.md), and for hybrid post-quantum
+signing, [docs/design/phase-17.md](design/phase-17.md).
 
 ## Where it is
 
@@ -13,6 +14,7 @@ page is the schema and format reference. Design:
 | Segment files | `/var/log/rk/audit/<first-batch>.jsonl` | `--audit-dir DIR` (`off` disables) |
 | Signing key | `/var/lib/rk/audit.key` (0600), public half in `audit.key.pub` | `--audit-key FILE` |
 | Allowed decisions too | no | `--audit-allow` |
+| PQC signing key (hybrid mode, phase 17) | off | `--audit-pqc-key FILE` (absent or `off` keeps it off; a path turns it on at that path, 0600, public half at `<path>.pub`) |
 
 In Kubernetes the chart keeps both on the host (`audit.hostPath`,
 `audit.keyHostPath`), so the chain continues across pod replacements.
@@ -35,6 +37,7 @@ chain: batches 0..411, head 4c1d9a0be2f7a311, signed by 8f2c51d07a6e9b13
 head: 412:4c1d9a0be2f7a3115e0b7d2c94a1f6e83b2d0c9f7a6e5d4c3b2a1908f7e6d5c4
 VERIFIED
 $ rk audit verify --pubkey /var/lib/rk/audit.key.pub --head 412:4c1d9a0be2f7a311...
+$ rk audit verify --pubkey /var/lib/rk/audit.key.pub --pqc-pubkey /var/lib/rk/audit.key.pqc.pub
 ```
 
 `rk audit tail` options:
@@ -59,7 +62,12 @@ evidence of tampering (each problem names the segment, line and batch), and
   old and the new key to accept a key change you made. Without `--pubkey`
   the key named in the oldest segment is taken on trust (with a warning) and
   any change fails;
-- with `--head SEQ:HASH`, when the chain does not pass through that head.
+- with `--head SEQ:HASH`, when the chain does not pass through that head;
+- in a hybrid-mode segment (one whose header names a PQC key, phase 17), a
+  batch missing its PQC signature, or whose PQC signature does not verify —
+  exactly like a bad Ed25519 signature, never a silent pass on the classical
+  signature alone. `--pqc-pubkey` pins PQC keys across a rotation the same
+  way `--pubkey` does. A log with no hybrid segments is unaffected.
 
 The files alone can only prove that they are consistent with themselves and
 with the key they name. Trust needs two things recorded off the host:
@@ -99,16 +107,35 @@ each batch closed by a trailer line:
 {"rk_batch":{"seq":12,"records":2,"prev":"<64 hex>","hash":"<64 hex>","sig":"<128 hex>","key_id":"8f2c51d07a6e9b13","v":2}}
 ```
 
+With hybrid post-quantum signing on (`--audit-pqc-key`, phase 17), the
+segment header also names the PQC key, and every trailer in it is `v3`
+with a second signature:
+
+```json
+{"rk_segment":{"seq":12,"prev":"<64 hex>","key_id":"8f2c51d07a6e9b13","public_key":"<64 hex>","pqc_key_id":"3a7c91fe02b4d6a8","pqc_public_key":"<64 hex>"}}
+{ ...OCSF record... }
+{ ...OCSF record... }
+{"rk_batch":{"seq":12,"records":2,"prev":"<64 hex>","hash":"<64 hex>","sig":"<128 hex>","key_id":"8f2c51d07a6e9b13","v":3,"alg":"ed25519+slh-dsa-sha2-128f","pqc_sig":"<34176 hex>","pqc_key_id":"3a7c91fe02b4d6a8"}}
+```
+
 - A batch is sealed every second or every 256 records, whichever comes
   first, and fsynced when sealed.
 - `hash = SHA-256("rk-audit-v2" ‖ prev ‖ seq as 8 bytes big-endian ‖
   records as 8 bytes big-endian ‖ the batch's record lines exactly as
   written, newlines included)`. Trailers written by rk 0.2.0 and earlier
   have no `v` and use `"rk-audit-v1"` without the record count; they still
-  verify. Changing a trailer's `v` changes the hash its signature must
-  match, so it fails verification.
+  verify. `v3` (hybrid) folds `alg` into the hash too (domain
+  `"rk-audit-v3"`, `alg`'s length and bytes between the record count and
+  the records), so it cannot be relabelled to a weaker or absent algorithm
+  without invalidating every signature over it. Changing a trailer's `v`
+  changes the hash its signature must match, so it fails verification.
 - `sig` is the Ed25519 signature of `hash` by the audit key; `key_id` is the
-  first 8 bytes of SHA-256 of the public key.
+  first 8 bytes of SHA-256 of the public key. `v3` adds `pqc_sig`, the
+  SLH-DSA-SHA2-128f signature of the same `hash`, required and checked
+  whenever the segment header names a PQC key — a `v2` trailer, or a `v3`
+  trailer missing `pqc_sig`, inside such a segment fails verification just
+  like a bad Ed25519 signature; it is never accepted on the Ed25519
+  signature alone.
 - `prev` is the previous batch's hash, across segments and restarts; the
   first batch ever chains to 32 zero bytes.
 - Hashing the bytes as written means nothing is re-serialised before
@@ -146,7 +173,10 @@ removed segment in the middle of the chain, removed oldest segments (unless
 `--allow-pruned`), a segment signed by a key that was not pinned or that
 differs from the rest of the log, a forged batch, an empty log, and, with
 `--head`, removal of the newest batches or a chain rewritten up to the
-recorded head.
+recorded head. In a hybrid-mode segment: a missing, tampered, or
+wrong-key PQC signature, a relabelled algorithm tag, and a PQC key that
+was not pinned or that changed without being pinned (same treatment as
+the Ed25519 key above).
 
 Not detectable from the files alone: which key and which chain are
 authoritative. Someone who can write the audit directory and replaces the

@@ -37,6 +37,7 @@ const USAGE: &str = "usage: rk-sensor [--policy FILE] [--watch-policy] \
                      [--k8s-cgroup-root auto|DIR] [--heartbeat-timeout SECS] \
                      [--state-file FILE] [--ring-size-mb N] \
                      [--audit-dir DIR|off] [--audit-key FILE] [--audit-allow] \
+                     [--audit-pqc-key FILE|off] \
                      [--metrics-addr ADDR|off] [--otlp-endpoint http://HOST:PORT] \
                      [--allow-delegated-cgroups] \
                      | --uninstall | --mount-bpffs | --selftest | --version | --help";
@@ -91,6 +92,11 @@ struct RunOpts {
     audit_key: Option<String>,
     /// Also record allowed decisions in the audit log.
     audit_allow: bool,
+    /// Hybrid post-quantum batch signing (phase 17 §4.4): absent or `off`
+    /// means no PQC key (the default, opt-in); a path turns it on there.
+    /// Unlike `audit_dir`/`metrics_addr`'s `on_or_off`, absent here means
+    /// off, not "on at a default path" — hybrid mode is opt-in.
+    audit_pqc_key: Option<String>,
     /// Bind a container cgroup whose delegated subtree is too deep for the
     /// ancestor-aware walk to cover (docs/design/cgroup-ancestry.md §4.B).
     allow_delegated_cgroups: bool,
@@ -159,6 +165,9 @@ fn parse_args(args: &[String]) -> Result<Mode, String> {
             "--audit-dir" => opts.audit_dir = Some(it.next().ok_or_else(unrecognised)?.clone()),
             "--audit-key" => opts.audit_key = Some(it.next().ok_or_else(unrecognised)?.clone()),
             "--audit-allow" => opts.audit_allow = true,
+            "--audit-pqc-key" => {
+                opts.audit_pqc_key = Some(it.next().ok_or_else(unrecognised)?.clone())
+            }
             "--allow-delegated-cgroups" => opts.allow_delegated_cgroups = true,
             "--metrics-addr" => {
                 let addr = it.next().ok_or_else(unrecognised)?;
@@ -738,14 +747,31 @@ fn run_daemon(opts: &RunOpts) -> Result<()> {
         let audit_ctx: SharedContext =
             Arc::new(std::sync::RwLock::new(Arc::new(engine.audit_context())));
         let audit_dir = on_or_off(opts.audit_dir.as_deref(), rk_audit::DEFAULT_DIR);
+        // Opt-in, unlike audit_dir/metrics_addr: absent or "off" means no
+        // PQC key (phase 17 §4.4), not "on at a default path".
+        let audit_pqc_key = match opts.audit_pqc_key.as_deref() {
+            None | Some("off") => None,
+            Some(path) => Some(path.to_string()),
+        };
         let writer = audit_dir.as_deref().and_then(|dir| {
             let key_path = opts.audit_key.as_deref().unwrap_or(rk_audit::DEFAULT_KEY);
             let opened = rk_audit::key::AuditKey::load_or_create(Path::new(key_path)).and_then(
-                |key| rk_audit::chain::Writer::open(Path::new(dir), key, Default::default()),
+                |mut key| {
+                    if let Some(pqc_path) = &audit_pqc_key {
+                        key.load_or_create_pqc(Path::new(pqc_path))?;
+                    }
+                    rk_audit::chain::Writer::open(Path::new(dir), key, Default::default())
+                },
             );
             match opened {
                 Ok(w) => {
-                    info!(dir, key_id = %w.key_id(), next_batch = w.head().next_seq, "audit log open");
+                    info!(
+                        dir,
+                        key_id = %w.key_id(),
+                        pqc_key_id = w.pqc_key_id().as_deref(),
+                        next_batch = w.head().next_seq,
+                        "audit log open"
+                    );
                     for d in w.discarded() {
                         if d.forged {
                             warn!(
@@ -1088,6 +1114,8 @@ mod tests {
                 "--audit-key",
                 "/k",
                 "--audit-allow",
+                "--audit-pqc-key",
+                "/k.pqc",
                 "--metrics-addr",
                 "0.0.0.0:9464",
                 "--otlp-endpoint",
@@ -1097,6 +1125,7 @@ mod tests {
                 audit_dir: Some("/a".into()),
                 audit_key: Some("/k".into()),
                 audit_allow: true,
+                audit_pqc_key: Some("/k.pqc".into()),
                 metrics_addr: Some("0.0.0.0:9464".into()),
                 otlp_endpoint: Some("http://127.0.0.1:4318".into()),
                 ..RunOpts::default()
@@ -1108,6 +1137,16 @@ mod tests {
         assert_eq!(on_or_off(Some("off"), "d"), None);
         assert_eq!(on_or_off(None, "d").as_deref(), Some("d"));
         assert_eq!(on_or_off(Some("/x"), "d").as_deref(), Some("/x"));
+        // audit_pqc_key is opt-in: absent means off (already covered by the
+        // empty-args default-mode test above), unlike on_or_off's other
+        // uses where absent means "on at a default path".
+        assert_eq!(
+            parse_args(&args(&["--audit-pqc-key", "off"])).unwrap(),
+            Mode::Run(RunOpts {
+                audit_pqc_key: Some("off".into()),
+                ..RunOpts::default()
+            })
+        );
     }
 
     #[test]
