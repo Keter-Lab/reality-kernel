@@ -1214,12 +1214,6 @@ checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
 
 [[package]]
 name = "rand_core"
-version = "0.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
-
-[[package]]
-name = "rand_core"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
@@ -1316,11 +1310,11 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "libc",
- "rand_core 0.10.1",
+ "rand_core 0.6.4",
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "signature 3.0.0",
+ "signature 2.3.0-pre.4",
  "slh-dsa",
 ]
 
@@ -1600,11 +1594,11 @@ dependencies = [
 
 [[package]]
 name = "signature"
-version = "2.3.0-pre.7"
+version = "2.3.0-pre.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6e22be6d22b655ff65ed5635383d63ac17a99c5c0a05a83a414d399056d4e1d"
+checksum = "054d71959c7051b9042c26af337f05cc930575ed2604d7d3ced3158383e59734"
 dependencies = [
- "rand_core 0.9.5",
+ "rand_core 0.6.4",
 ]
 
 [[package]]
@@ -1634,7 +1628,7 @@ dependencies = [
  "rand_core 0.6.4",
  "sha2 0.10.9",
  "sha3",
- "signature 2.3.0-pre.7",
+ "signature 2.3.0-pre.4",
  "typenum",
  "zerocopy",
 ]
