@@ -45,6 +45,8 @@ pub fn decision_key(hook: &str, verdict: &str) -> String {
 pub struct AuditInfo {
     pub key_id: String,
     pub head_hash: String,
+    /// Empty when hybrid post-quantum signing is off (phase 17 §4.4).
+    pub pqc_key_id: String,
 }
 
 /// Counters kept by the worker and the exporters.
@@ -246,9 +248,10 @@ pub fn render(m: &Metrics, s: &Snapshot) -> String {
         );
         let _ = writeln!(
             out,
-            "rk_audit_info{{key_id=\"{}\",head_hash=\"{}\"}} 1",
+            "rk_audit_info{{key_id=\"{}\",head_hash=\"{}\",pqc_key_id=\"{}\"}} 1",
             escape(&info.key_id),
-            escape(&info.head_hash)
+            escape(&info.head_hash),
+            escape(&info.pqc_key_id)
         );
     }
     out
@@ -319,6 +322,7 @@ mod tests {
             AuditInfo {
                 key_id: "abcd".into(),
                 head_hash: "ff".into(),
+                pqc_key_id: String::new(),
             },
         );
         let text = render(&m, &snapshot());
@@ -333,7 +337,7 @@ mod tests {
             "rk_enforcement_available{capability=\"network\"} 1",
             "rk_enforcement_available{capability=\"lsm\"} 0",
             "rk_audit_head_seq 12",
-            "rk_audit_info{key_id=\"abcd\",head_hash=\"ff\"} 1",
+            "rk_audit_info{key_id=\"abcd\",head_hash=\"ff\",pqc_key_id=\"\"} 1",
         ] {
             assert!(
                 text.lines().any(|l| l == line),

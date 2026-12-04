@@ -8,6 +8,15 @@ and container image. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Hybrid post-quantum audit signing (opt-in): `rk-sensor --audit-pqc-key
+  FILE` signs every sealed batch with both Ed25519 and SLH-DSA-SHA2-128f,
+  so a future break of Ed25519 alone cannot forge the audit log. Off by
+  default; `rk audit verify --pqc-pubkey` pins PQC keys across a rotation.
+  Fully additive: a log with no PQC key behaves exactly as before.
+  (docs/design/phase-17.md)
+
 ### Fixed
 
 - rk-sensor exits with an error, so systemd or Kubernetes restarts it, when
