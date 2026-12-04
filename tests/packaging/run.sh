@@ -221,14 +221,21 @@ t_upgrade() {
     echo "upgraded $before -> $(installed): 0 of $tries denied connects got through; audit chain intact"
 }
 
-# docs/design/adoption.md §4 on a host without BPF LSM: rk init writes a
-# network-only starter, never replaces a policy in use without --force, and
-# rk policy suggest turns an agent's AUDIT run into an ENFORCE profile.
+# docs/design/adoption.md §4: rk init writes a starter that fits this host
+# (network-only without BPF LSM, network+exec+secrets with it; rk-cli's
+# init.rs reads the same /sys/kernel/security/lsm this test does), never
+# replaces a policy in use without --force, and rk policy suggest turns an
+# agent's AUDIT run into an ENFORCE profile.
 t_init() {
     local out g0
     out="$(rk init --print 2>&1)" || fail "rk init --print failed: $out"
-    contains 'deny_raw_sockets = false' <<<"$out" || fail "starter is not network-only without BPF LSM: $out"
-    contains 'profiles.agent.exec' <<<"$out" && fail "starter has exec rules the sensor would refuse: $out"
+    if grep -qw bpf /sys/kernel/security/lsm 2>/dev/null; then
+        contains 'profiles.agent.exec' <<<"$out" \
+            || fail "starter has no exec rules although BPF LSM is active: $out"
+    else
+        contains 'deny_raw_sockets = false' <<<"$out" || fail "starter is not network-only without BPF LSM: $out"
+        contains 'profiles.agent.exec' <<<"$out" && fail "starter has exec rules the sensor would refuse: $out"
+    fi
     if out="$(rk init 2>&1)"; then
         fail "rk init replaced the suite's policy without --force"
     fi
