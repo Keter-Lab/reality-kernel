@@ -11,6 +11,13 @@ updates:
     ignore:
       - dependency-name: "bindgen"
         versions: [">= 0.73"]
+      # Pinned to exactly what slh-dsa 0.1.0 was written against
+      # (docs/design/phase-17.md §4.5/§8 decision 3): a newer signature
+      # (a real 3.0.0 superseded the 2.3.0-pre.* train) or rand_core (0.9+
+      # renamed CryptoRngCore) fails to compile against it.
+      - dependency-name: "signature"
+      - dependency-name: "rand_core"
+        versions: [">= 0.7"]
     groups:
       cargo:
         patterns: ["*"]
