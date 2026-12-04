@@ -221,14 +221,21 @@ t_upgrade() {
     echo "upgraded $before -> $(installed): 0 of $tries denied connects got through; audit chain intact"
 }
 
-# docs/design/adoption.md §4 on a host without BPF LSM: rk init writes a
-# network-only starter, never replaces a policy in use without --force, and
-# rk policy suggest turns an agent's AUDIT run into an ENFORCE profile.
+# docs/design/adoption.md §4: rk init writes a starter that fits this host
+# (network-only without BPF LSM, network+exec+secrets with it; rk-cli's
+# init.rs reads the same /sys/kernel/security/lsm this test does), never
+# replaces a policy in use without --force, and rk policy suggest turns an
+# agent's AUDIT run into an ENFORCE profile.
 t_init() {
     local out g0
     out="$(rk init --print 2>&1)" || fail "rk init --print failed: $out"
-    contains 'deny_raw_sockets = false' <<<"$out" || fail "starter is not network-only without BPF LSM: $out"
-    contains 'profiles.agent.exec' <<<"$out" && fail "starter has exec rules the sensor would refuse: $out"
+    if grep -qw bpf /sys/kernel/security/lsm 2>/dev/null; then
+        contains 'profiles.agent.exec' <<<"$out" \
+            || fail "starter has no exec rules although BPF LSM is active: $out"
+    else
+        contains 'deny_raw_sockets = false' <<<"$out" || fail "starter is not network-only without BPF LSM: $out"
+        contains 'profiles.agent.exec' <<<"$out" && fail "starter has exec rules the sensor would refuse: $out"
+    fi
     if out="$(rk init 2>&1)"; then
         fail "rk init replaced the suite's policy without --force"
     fi
@@ -241,15 +248,24 @@ t_init() {
     (cd / && rk run --profile agent -- /bin/bash -c 'exec 3<>/dev/udp/127.0.0.1/9') \
         || fail "the agent's connect failed in AUDIT"
     # The decision reaches the log with the next audit batch; slow runners need
-    # more than one batch interval, so poll like wait_generation (15 s).
+    # more than one batch interval, so poll like wait_generation (15 s). With
+    # BPF LSM active, the exec of /bin/bash itself seals a record almost at
+    # once, so `rk policy suggest` can succeed well before the connect's own
+    # batch is sealed: wait for the connect to actually show up, not just for
+    # the command to exit zero (a prior version of this loop broke on exactly
+    # that distinction once exec decisions gave it something to succeed on
+    # before the network decision existed).
     local ok=0
     for _ in $(seq 1 30); do
-        out="$(rk policy suggest --profile agent 2>/tmp/rk-suggest.err)" && { ok=1; break; }
+        if out="$(rk policy suggest --profile agent 2>/tmp/rk-suggest.err)" \
+            && contains '127.0.0.0/8' <<<"$out"; then
+            ok=1
+            break
+        fi
         sleep 0.5
     done
-    [ "$ok" = 1 ] || fail "rk policy suggest failed: $(cat /tmp/rk-suggest.err)"
+    [ "$ok" = 1 ] || fail "rk policy suggest never allowed the agent's connect: $(cat /tmp/rk-suggest.err) $out"
     contains 'mode = "enforce"' <<<"$out" || fail "suggestion is not in ENFORCE: $out"
-    contains '127.0.0.0/8' <<<"$out" || fail "suggestion does not allow the agent's connect: $out"
     printf '%s\n' "$out" >/tmp/rk-suggested.toml
     rk policy apply --dry-run /tmp/rk-suggested.toml >/dev/null 2>&1 \
         || fail "the suggestion does not apply: $(rk policy apply --dry-run /tmp/rk-suggested.toml 2>&1 | tail -n 3)"
