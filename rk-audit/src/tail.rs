@@ -12,8 +12,14 @@ pub fn is_record(v: &Value) -> bool {
     v.get("rk_segment").is_none() && v.get("rk_batch").is_none()
 }
 
-/// Whether a record passes the `--verdict` and `--session` filters.
-pub fn matches(v: &Value, verdict: Option<&str>, session: Option<&str>) -> bool {
+/// Whether a record passes the `--verdict`, `--session` and `--profile`
+/// filters.
+pub fn matches(
+    v: &Value,
+    verdict: Option<&str>,
+    session: Option<&str>,
+    profile: Option<&str>,
+) -> bool {
     let rk = rk_fields(v);
     if let Some(want) = verdict {
         let got = rk.and_then(|rk| rk.get("verdict")).and_then(Value::as_str);
@@ -27,6 +33,12 @@ pub fn matches(v: &Value, verdict: Option<&str>, session: Option<&str>) -> bool 
     }
     if let Some(want) = session {
         let got = v.pointer("/actor/session/uid").and_then(Value::as_str);
+        if got != Some(want) {
+            return false;
+        }
+    }
+    if let Some(want) = profile {
+        let got = v.pointer("/policy/name").and_then(Value::as_str);
         if got != Some(want) {
             return false;
         }
@@ -242,16 +254,26 @@ mod tests {
     }
 
     #[test]
-    fn filters_by_verdict_and_session() {
+    fn filters_by_verdict_session_and_profile() {
         let deny = record(Verdict::Deny);
-        assert!(matches(&deny, Some("deny"), Some("s1")));
-        assert!(!matches(&deny, Some("audit"), None));
-        assert!(!matches(&deny, None, Some("s2")));
+        assert!(matches(&deny, Some("deny"), Some("s1"), None));
+        assert!(!matches(&deny, Some("audit"), None, None));
+        assert!(!matches(&deny, None, Some("s2"), None));
         assert!(matches(
             &record(Verdict::AuditWouldDeny),
             Some("audit"),
+            None,
             None
         ));
+        assert!(matches(&deny, None, None, Some("agent")));
+        assert!(matches(&deny, Some("deny"), Some("s1"), Some("agent")));
+        assert!(!matches(&deny, None, None, Some("other")));
+        assert!(!matches(&deny, None, None, Some("agen")));
+        // A record without a profile never matches a profile filter.
+        let mut unprofiled = deny.clone();
+        unprofiled["policy"].as_object_mut().unwrap().remove("name");
+        assert!(matches(&unprofiled, None, None, None));
+        assert!(!matches(&unprofiled, None, None, Some("agent")));
     }
 
     #[test]
