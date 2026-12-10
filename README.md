@@ -170,7 +170,11 @@ Kubernetes: the Helm chart in [`deploy/helm/reality-kernel`](deploy/helm/reality
 runs the sensor as a DaemonSet with the NRI plugin. Full guide:
 [docs/install.md](docs/install.md).
 
-Releases are signed with Sigstore and carry SLSA provenance and an SBOM;
+No `cargo` or `clang` needed: `install.sh` fetches a signed, pre-built
+release (static binaries, `.deb`, or `.rpm`, whichever fits), not a source
+build. Prefer to fetch one yourself? They're on the
+[releases page](https://github.com/Keter-Lab/reality-kernel/releases),
+every file signed with Sigstore and carrying SLSA provenance and an SBOM;
 [how to verify one](docs/releases.md#verifying-a-release).
 
 ## Supported kernels
@@ -199,6 +203,7 @@ on x86_64; arm64 is built and unit-tested. Details:
 | [Architecture](docs/architecture.md) and [ADRs](docs/decisions/README.md) | how it is built and why |
 | [Containment scorecard](docs/scorecard.md) | what a misbehaving agent tries, what is contained, what is not yet |
 | [Threat model](docs/threat-model.md) | what it protects against, and what it does not |
+| [vs. containers, sandboxes and EDR](docs/comparison.md) | where it differs from Docker, firejail, gVisor and EDR, and the limit they all share |
 | [Roadmap](ROADMAP.md) | what comes next, by release |
 | [Hardening](docs/hardening.md) | host settings that matter |
 | [Testing](docs/testing.md) and [evidence](docs/evidence.md) | how every claim is tested |
