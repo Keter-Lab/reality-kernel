@@ -16,6 +16,8 @@ and container image. The format follows
   default; `rk audit verify --pqc-pubkey` pins PQC keys across a rotation.
   Fully additive: a log with no PQC key behaves exactly as before.
   (docs/design/phase-17.md)
+- `rk audit tail --profile NAME` prints only the decisions of one profile,
+  alongside the `--verdict` and `--session` filters.
 
 ### Fixed
 
