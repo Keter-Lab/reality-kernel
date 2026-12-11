@@ -53,8 +53,23 @@ Expect `checksum ok`, then `signature ok` if `cosign` is installed (otherwise
 a note that only the checksum was checked), then the package install and an
 `rk doctor` report ending in `No blocking problem found.` The installer
 refuses a package that does not match its checksum or signature; that is a
-reason to stop, not to retry another way. Pin a version with
-`sh install.sh --version X.Y.Z`. Manual install and verification:
+reason to stop, not to retry another way. To pin a version, first download
+the installer, then run it:
+
+```sh
+curl -fsSLo install.sh https://realitykernel.dev/install.sh
+sh install.sh --version X.Y.Z
+```
+
+If `rk doctor` reports that bpffs is not mounted, mount it and rerun the
+check:
+
+```sh
+sudo mount -t bpf bpf /sys/fs/bpf
+sudo rk doctor
+```
+
+Manual install and verification:
 [install.md](install.md), [releases.md](releases.md).
 
 ## 3. Start in AUDIT
@@ -81,7 +96,7 @@ Cover the paths it really takes (a full task, not just start-up). Then:
 
 ```sh
 sudo rk policy suggest --profile agent --out agent.toml
-rk policy diff agent.toml
+sudo rk policy diff agent.toml
 ```
 
 The suggestion is the whole policy file with the `agent` profile in ENFORCE,
@@ -90,6 +105,67 @@ needs a human: secret files the agent read (they stay denied), interpreters
 (allowing one allows any script), public addresses that may change, raw
 sockets or TUN/TAP attempts, and executables it could not locate (add
 `--search DIR` for the agent's own tools). It never applies anything.
+
+## Worked example: OpenCode on Linux
+
+This example records a real run using Reality Kernel 0.3.1, OpenCode
+v2.5.1 and the `opencode/big-pickle` model. User-specific paths are
+anonymized below.
+
+Initialize the starter policy:
+
+```console
+$ sudo rk init
+Wrote /etc/rk/policy.toml
+Applied: generation 2, 2 profiles
+```
+
+Run a coding task under the AUDIT profile. The home-directory path
+below is anonymized:
+
+```console
+$ rk run --profile agent -- $HOME/.opencode/bin/opencode run --model opencode/big-pickle "Create /tmp/rk-agent-demo/hello.py containing a program that prints exactly: Hello from a Reality Kernel monitored coding agent! Run it, verify its output, and report the files and commands. Do not modify the repository or security policies."
+
+> build · big-pickle
+← Write /tmp/rk-agent-demo/hello.py
+Created file successfully: /tmp/rk-agent-demo/hello.py
+$ mkdir -p /tmp/rk-agent-demo
+(no output, exit code 0)
+$ python3 /tmp/rk-agent-demo/hello.py
+Hello from a Reality Kernel monitored coding agent!
+```
+
+The agent reported that it created `hello.py`, ran it, and verified the
+output. No repository files or security policies were modified.
+
+Generate and review the suggestion:
+
+```console
+$ sudo rk policy suggest --profile agent --out agent.toml
+Wrote agent.toml: 8 records: 1 destination(s), 1 executable(s) (0 not located, 0 replaced since and not learned), 0 protected file(s) read
+Next: rk policy diff agent.toml
+
+$ sudo rk policy diff agent.toml
+- agent: mode = audit
++ agent: exec.allow /home/USER/.opencode/bin/opencode
++ agent: mode = enforce
++ agent: network.allow ::ffff:127.0.0.0/104 ports 49374 tcp
+```
+
+The executable path above is anonymized. The actual diff showed the
+user-specific OpenCode path. The generated policy contained the IPv4
+loopback network rule `127.0.0.0/8` for TCP port `49374`.
+
+The coding agent reviewed the suggestion and explained the proposed
+executable and network permissions. It then asked:
+
+> Do you approve applying this ENFORCE policy?
+
+**Human approval checkpoint:** No approval was given and the suggested
+policy was not applied. The active profile remained in AUDIT.
+
+This example demonstrates the propose-and-review workflow. It does not
+demonstrate an actual transition to ENFORCE.
 
 ## 5. Enforce (the human's step)
 
