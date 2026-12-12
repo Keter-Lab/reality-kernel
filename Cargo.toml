@@ -28,7 +28,7 @@ aya = "0.16"
 clap = { version = "4", features = ["derive", "env"] }
 hex = "0.4"
 ed25519-dalek = { version = "3", features = ["rand_core", "zeroize"] }
-slh-dsa = { version = "0.1", default-features = false, features = ["alloc"] }
+slh-dsa = { version = "0.2", default-features = false, features = ["alloc"] }
 # Exact, not a caret range: slh-dsa 0.1.0 was written against this pre-release
 # and a fresh resolve otherwise picks a newer, API-incompatible one
 # (docs/design/phase-17.md §4.5/§8 decision 3).
