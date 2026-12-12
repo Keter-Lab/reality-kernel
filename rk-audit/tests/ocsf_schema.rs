@@ -3,7 +3,7 @@
 //! schema.ocsf.io): class and category ids, required attributes, known
 //! attribute names, enum values, and the same for every nested object.
 
-use rk_audit::ocsf::{decision, loss, Activity, Decision, Process, Verdict};
+use rk_audit::ocsf::{decision, loss, runtime_timeout, Activity, Decision, Process, Verdict};
 use serde_json::Value;
 
 fn schema() -> Value {
@@ -233,6 +233,16 @@ fn every_kind_of_record() -> Vec<Value> {
             }
         }
     }
+    out.push(runtime_timeout(
+        1_760_000_000_000,
+        "node-a",
+        "0.1.0",
+        "agent-123",
+        100,
+        "agent",
+        Some("session-1"),
+        4242,
+    ));
     out.push(loss(1_760_000_000_000, "node-a", "0.1.0", 5, 2));
     out
 }

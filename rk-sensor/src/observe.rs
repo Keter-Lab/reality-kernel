@@ -126,15 +126,17 @@ impl Observer {
         }
     }
 
-    fn write(&mut self, record: &Value) {
+    fn write(&mut self, record: &Value) -> bool {
         let Some(w) = self.writer.as_mut() else {
-            return;
+            return false;
         };
+
         let before = w.head().next_seq;
-        match w.append(record) {
+        let success = match w.append(record) {
             Ok(()) => {
                 self.metrics.audit_records.fetch_add(1, Ordering::Relaxed);
                 self.failing = false;
+                true
             }
             Err(e) => {
                 self.metrics
@@ -144,9 +146,12 @@ impl Observer {
                     error!(error = %format!("{e:#}"), "audit log write failed");
                     self.failing = true;
                 }
+                false
             }
-        }
+        };
+
         self.after_write(before);
+        success
     }
 
     fn after_write(&mut self, before: u64) {
@@ -268,6 +273,53 @@ impl RecordHandler for Observer {
 
     fn tick(&mut self) {
         self.record_losses();
+
+        // Process runtime-timeout events from the agent registry.
+        // Keep events queued if audit writing is unavailable.
+        let timeout_events = if self.writer.is_some() {
+            self.registry
+                .as_ref()
+                .map(|registry| registry.drain_timeout_events())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let mut pending = Vec::new();
+        let mut events = timeout_events.into_iter();
+
+        while let Some(event) = events.next() {
+            let time_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .try_into()
+                .unwrap_or(i64::MAX);
+
+            let record = ocsf::runtime_timeout(
+                time_ms,
+                &self.hostname,
+                &self.version,
+                &event.agent_id,
+                event.pid,
+                &event.profile,
+                event.session_id.as_deref(),
+                event.cgroup_id,
+            );
+
+            if !self.write(&record) {
+                pending.push(event);
+                pending.extend(events);
+                break;
+            }
+        }
+
+        if !pending.is_empty() {
+            if let Some(registry) = &self.registry {
+                registry.requeue_timeout_events(pending);
+            }
+        }
+
         if let Some(w) = self.writer.as_mut() {
             let before = w.head().next_seq;
             if let Err(e) = w.tick() {

@@ -66,27 +66,36 @@ pub fn open_cgroup_dir(path: &Path) -> Result<OwnedFd> {
 
 /// Kill all processes in the agent cgroup.
 ///
-/// Uses `cgroup.kill` (Linux 5.14+). If `cgroup.kill` is absent, falls back to
-/// reading `cgroup.procs` and sending `SIGKILL` to each process.
+/// Uses `cgroup.kill` (Linux 5.14+) when available. If that operation fails
+/// or the file is absent, falls back to reading `cgroup.procs` and sending
+/// `SIGKILL` to each process.
 pub fn kill_cgroup(path: &Path) -> Result<()> {
     let kill_file = path.join("cgroup.kill");
-    if kill_file.exists() {
-        if let Err(e) = fs::write(&kill_file, b"1\n") {
-            // If already empty or failed, proceed to procs fallback
-            tracing::debug!(path = %kill_file.display(), error = %e, "cgroup.kill write failed");
-        }
+
+    // Prefer the kernel's cgroup-wide kill operation.
+    if kill_file.exists() && fs::write(&kill_file, b"1\n").is_ok() {
+        return Ok(());
     }
 
-    // Fallback or belt-and-suspenders: kill any remaining procs
+    // Fallback: kill each process listed in cgroup.procs.
     let procs_file = path.join("cgroup.procs");
-    if procs_file.exists() {
-        if let Ok(content) = fs::read_to_string(&procs_file) {
-            for line in content.lines() {
-                if let Ok(pid) = line.trim().parse::<i32>() {
-                    unsafe {
-                        libc::kill(pid, libc::SIGKILL);
-                    }
-                }
+    let content = fs::read_to_string(&procs_file)
+        .with_context(|| format!("failed to read {}", procs_file.display()))?;
+
+    for line in content.lines() {
+        let pid = line
+            .trim()
+            .parse::<i32>()
+            .with_context(|| format!("invalid PID in {}", procs_file.display()))?;
+
+        let result = unsafe { libc::kill(pid, libc::SIGKILL) };
+
+        if result < 0 {
+            let error = std::io::Error::last_os_error();
+
+            // The process may have exited between reading and killing it.
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error).with_context(|| format!("failed to kill PID {pid}"));
             }
         }
     }
@@ -99,6 +108,7 @@ pub fn drain_and_remove_cgroup(path: &Path, timeout: Duration) -> Result<()> {
     let start = Instant::now();
     let events_file = path.join("cgroup.events");
     let procs_file = path.join("cgroup.procs");
+    let mut drained = false;
 
     while start.elapsed() < timeout {
         let is_empty = if events_file.exists() {
@@ -118,15 +128,23 @@ pub fn drain_and_remove_cgroup(path: &Path, timeout: Duration) -> Result<()> {
         };
 
         if is_empty {
+            drained = true;
             break;
         }
 
-        // Send SIGKILL again if still populated after 50ms
+        // Send SIGKILL again if still populated after 50ms.
         if start.elapsed() > Duration::from_millis(50) {
             let _ = kill_cgroup(path);
         }
 
         sleep(Duration::from_millis(10));
+    }
+
+    if !drained {
+        anyhow::bail!(
+            "timed out waiting for agent cgroup to become empty: {}",
+            path.display()
+        );
     }
 
     if path.exists() {

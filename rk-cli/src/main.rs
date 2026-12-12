@@ -38,6 +38,11 @@ enum Commands {
         /// Session id for audit and attestation linkage
         #[arg(long, env = "RK_SESSION_ID")]
         session: Option<String>,
+
+        /// Maximum time the agent is allowed to run (e.g. 30s, 5m, 2h)
+        #[arg(long, value_parser = parse_max_runtime)]
+        max_runtime: Option<Duration>,
+
         /// Command and arguments to execute
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
@@ -198,8 +203,9 @@ fn main() -> ExitCode {
         Commands::Run {
             profile,
             session,
+            max_runtime,
             cmd,
-        } => run_agent(&profile, session.as_deref(), &cmd),
+        } => run_agent(&profile, session.as_deref(), max_runtime, &cmd),
         Commands::Policy { command } => match run_policy(command) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -516,7 +522,35 @@ fn run_audit_verify(
     Ok(r.ok())
 }
 
-fn run_agent(profile: &str, session: Option<&str>, cmd: &[String]) -> ExitCode {
+fn parse_max_runtime(value: &str) -> Result<Duration, String> {
+    let (number, multiplier) = if let Some(number) = value.strip_suffix('s') {
+        (number, 1u64)
+    } else if let Some(number) = value.strip_suffix('m') {
+        (number, 60u64)
+    } else if let Some(number) = value.strip_suffix('h') {
+        (number, 3600u64)
+    } else {
+        return Err("use a duration such as 30s, 5m, or 2h".into());
+    };
+
+    let amount = number
+        .parse::<u64>()
+        .map_err(|_| "duration must contain a positive whole number".to_string())?;
+
+    let seconds = amount
+        .checked_mul(multiplier)
+        .filter(|seconds| *seconds > 0)
+        .ok_or_else(|| "duration must be positive and within the supported range".to_string())?;
+
+    Ok(Duration::from_secs(seconds))
+}
+
+fn run_agent(
+    profile: &str,
+    session: Option<&str>,
+    max_runtime: Option<Duration>,
+    cmd: &[String],
+) -> ExitCode {
     let client = match Client::connect(None) {
         Ok(c) => c,
         Err(e) => {
@@ -528,7 +562,14 @@ fn run_agent(profile: &str, session: Option<&str>, cmd: &[String]) -> ExitCode {
     let env = std::env::vars().collect::<Vec<_>>();
     let cwd_buf = std::env::current_dir().ok();
     let cwd_str = cwd_buf.as_deref().and_then(|p| p.to_str());
-    match client.run(profile, session, cwd_str, cmd, &env) {
+    match client.run(
+        profile,
+        session,
+        max_runtime.map(|duration| duration.as_secs()),
+        cwd_str,
+        cmd,
+        &env,
+    ) {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(e) => {
             eprintln!("rk run error: {e:#}");
@@ -732,6 +773,22 @@ fn yes_no(v: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_max_runtime_units() {
+        assert_eq!(parse_max_runtime("30s").unwrap(), Duration::from_secs(30));
+        assert_eq!(parse_max_runtime("5m").unwrap(), Duration::from_secs(300));
+        assert_eq!(parse_max_runtime("2h").unwrap(), Duration::from_secs(7200));
+    }
+
+    #[test]
+    fn rejects_invalid_max_runtime() {
+        assert!(parse_max_runtime("0s").is_err());
+        assert!(parse_max_runtime("abc").is_err());
+        assert!(parse_max_runtime("-2h").is_err());
+        assert!(parse_max_runtime("10").is_err());
+        assert!(parse_max_runtime("999999999999999999999h").is_err());
+    }
 
     #[test]
     fn filters_by_since() {
