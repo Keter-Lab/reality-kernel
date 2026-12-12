@@ -3,7 +3,7 @@ module github.com/Keter-Lab/reality-kernel/rk-nri
 go 1.26.0
 
 // The toolchain CI and releases build with; setup-go reads it.
-toolchain go1.27.3
+toolchain go1.27.5
 
 require github.com/containerd/nri v0.12.5
 
