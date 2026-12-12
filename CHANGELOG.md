@@ -19,6 +19,8 @@ and container image. The format follows
 - `rk init` protects more credential files in the starter profile: the
   Vault token, Terraform, Cargo and RubyGems credentials, the 1Password CLI
   config and the `pass` password store.
+- `rk audit tail --profile NAME` prints only the decisions of one profile,
+  alongside the `--verdict` and `--session` filters.
 
 ### Fixed
 
