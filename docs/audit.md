@@ -29,6 +29,7 @@ the sensor keeps enforcing, logs the error, and reports it in `rk status`
 $ rk audit tail -n 5
 2026-10-22T12:00:01.204Z DENY   Open 10.99.0.1:80/udp  rule 3 (agent) gen 7  pid 4312 /usr/bin/python3  session s-81
 $ rk audit tail -f --verdict deny --session s-81
+$ rk audit tail --profile agent
 $ rk audit tail --since 15m
 $ rk audit tail --json | jq .
 $ rk audit verify --pubkey /var/lib/rk/audit.key.pub
@@ -46,6 +47,7 @@ $ rk audit verify --pubkey /var/lib/rk/audit.key.pub --pqc-pubkey /var/lib/rk/au
 - `--since <DURATION>`: show only records from the last `30s`, `15m`, `2h`, `1d` (a positive whole number); `-n` still caps how many are printed, so use `-n 0` for all of them
 - `--verdict <VERDICT>`: filter by verdict (`deny`, `audit`, `allow`)
 - `--session <ID>`: filter by agent session id
+- `--profile <NAME>`: filter by profile name; a record that names no profile never matches
 - `--json`: emit raw OCSF JSON lines instead of summary lines
 
 `rk audit verify` exits 0 when everything verifies, 2 when it finds

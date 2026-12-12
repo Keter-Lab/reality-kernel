@@ -105,6 +105,9 @@ enum AuditCommands {
         /// Only decisions of this agent session
         #[arg(long)]
         session: Option<String>,
+        /// Only decisions of this profile
+        #[arg(long)]
+        profile: Option<String>,
         /// Only records from the last 30s, 15m, 2h, 1d, ...
         #[arg(long)]
         since: Option<String>,
@@ -246,6 +249,7 @@ fn main() -> ExitCode {
                     json,
                     verdict,
                     session,
+                    profile,
                     since,
                     lines,
                 },
@@ -255,6 +259,7 @@ fn main() -> ExitCode {
             json,
             verdict.as_deref(),
             session.as_deref(),
+            profile.as_deref(),
             since.as_deref(),
             lines,
         ) {
@@ -299,10 +304,11 @@ fn audit_line(
     json: bool,
     verdict: Option<&str>,
     session: Option<&str>,
+    profile: Option<&str>,
     since_ms: Option<i64>,
 ) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
-    if !rk_audit::tail::is_record(&v) || !rk_audit::tail::matches(&v, verdict, session) {
+    if !rk_audit::tail::is_record(&v) || !rk_audit::tail::matches(&v, verdict, session, profile) {
         return None;
     }
     if let Some(cutoff) = since_ms {
@@ -337,12 +343,14 @@ fn read_new_lines(path: &Path, offset: &mut u64, partial: &mut String) -> Result
     Ok(complete)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_audit_tail(
     dir: &Path,
     follow: bool,
     json: bool,
     verdict: Option<&str>,
     session: Option<&str>,
+    profile: Option<&str>,
     since: Option<&str>,
     lines: usize,
 ) -> Result<()> {
@@ -362,7 +370,7 @@ fn run_audit_tail(
         let text = fs::read_to_string(seg).with_context(|| format!("read {}", seg.display()))?;
         let found: Vec<String> = text
             .lines()
-            .filter_map(|l| audit_line(l, json, verdict, session, since_ms))
+            .filter_map(|l| audit_line(l, json, verdict, session, profile, since_ms))
             .collect();
         for line in found.into_iter().rev() {
             shown.push_front(line);
@@ -391,7 +399,7 @@ fn run_audit_tail(
         let newest = rk_audit::chain::segments(dir)?.last().cloned();
         let emit = |path: &Path, offset: &mut u64, partial: &mut String| -> Result<()> {
             for l in read_new_lines(path, offset, partial)? {
-                if let Some(out) = audit_line(&l, json, verdict, session, since_ms) {
+                if let Some(out) = audit_line(&l, json, verdict, session, profile, since_ms) {
                     println!("{out}");
                 }
             }
@@ -742,15 +750,15 @@ mod tests {
         .to_string();
 
         // No cutoff: both match
-        assert!(audit_line(&line_old, false, None, None, None).is_some());
-        assert!(audit_line(&line_new, false, None, None, None).is_some());
+        assert!(audit_line(&line_old, false, None, None, None, None).is_some());
+        assert!(audit_line(&line_new, false, None, None, None, None).is_some());
 
         // Cutoff at 1_500_000: old is filtered out, new matches
-        assert!(audit_line(&line_old, false, None, None, Some(1_500_000)).is_none());
-        assert!(audit_line(&line_new, false, None, None, Some(1_500_000)).is_some());
+        assert!(audit_line(&line_old, false, None, None, None, Some(1_500_000)).is_none());
+        assert!(audit_line(&line_new, false, None, None, None, Some(1_500_000)).is_some());
 
         // Cutoff at 2_500_000: both filtered out
-        assert!(audit_line(&line_old, false, None, None, Some(2_500_000)).is_none());
-        assert!(audit_line(&line_new, false, None, None, Some(2_500_000)).is_none());
+        assert!(audit_line(&line_old, false, None, None, None, Some(2_500_000)).is_none());
+        assert!(audit_line(&line_new, false, None, None, None, Some(2_500_000)).is_none());
     }
 }
