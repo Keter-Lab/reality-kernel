@@ -106,6 +106,14 @@ needs a human: secret files the agent read (they stay denied), interpreters
 sockets or TUN/TAP attempts, and executables it could not locate (add
 `--search DIR` for the agent's own tools). It never applies anything.
 
+To limit how long an agent may run, use `--max-runtime` with a duration in seconds, minutes, or hours:
+
+```sh
+rk run --profile agent --max-runtime 2h -- <the agent's usual command>
+```
+
+When the limit is reached, the daemon terminates the agent's cgroup. The command exits with status `124`, and the timeout is recorded in the audit log.
+
 ## Worked example: OpenCode on Linux
 
 This example records a real run using Reality Kernel 0.3.1, OpenCode

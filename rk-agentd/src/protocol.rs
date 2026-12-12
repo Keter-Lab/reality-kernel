@@ -20,6 +20,7 @@ pub enum Request {
     Run {
         profile: String,
         session: Option<String>,
+        max_runtime_secs: Option<u64>,
         cwd: Option<String>,
         cmd: Vec<String>,
         env: Vec<(String, String)>,
@@ -301,6 +302,7 @@ mod tests {
         let req = Request::Run {
             profile: "test-profile".into(),
             session: Some("sess-123".into()),
+            max_runtime_secs: Some(120),
             cwd: Some("/home/agent/workspace".into()),
             cmd: vec!["python".into(), "agent.py".into()],
             env: vec![("KEY".into(), "VAL".into())],
