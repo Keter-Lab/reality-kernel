@@ -16,6 +16,10 @@ and container image. The format follows
   default; `rk audit verify --pqc-pubkey` pins PQC keys across a rotation.
   Fully additive: a log with no PQC key behaves exactly as before.
   (docs/design/phase-17.md)
+- `rk policy suggest` calls out more interpreters when it allows one:
+  `pwsh`, `irb`, `Rscript`, `julia`, `guile`, `sbcl`, `jshell`, `groovy`,
+  `elixir` and `erl`, including versions named with a dash
+  (`julia-1.11`).
 - `rk audit tail --profile NAME` prints only the decisions of one profile,
   alongside the `--verdict` and `--session` filters.
 
