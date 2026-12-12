@@ -125,8 +125,11 @@ the destination is refused), and the `--force` backup is created exclusively
 
 A fixed, documented list, checked under the launching user's home:
 `~/.ssh`, `~/.aws/credentials`, `~/.config/gcloud`, `~/.azure`,
-`~/.kube/config`, `~/.docker/config.json`, `~/.config/gh/hosts.yml`,
-`~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.pypirc`. Only existing
+`~/.kube/config`, `~/.docker/config.json`, `~/.vault-token`,
+`~/.terraform.d/credentials.tfrc.json`, `~/.config/gh/hosts.yml`,
+`~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.pypirc`,
+`~/.cargo/credentials.toml`, `~/.gem/credentials`, `~/.config/op` (1Password
+CLI), `~/.password-store` (pass). Only existing
 paths are listed (file rules bind to file identity at apply time). This is
 also the seed of the secret classes v0.5.0 builds on.
 
