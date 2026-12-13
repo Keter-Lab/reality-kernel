@@ -199,3 +199,11 @@ and suggest again.
   a working kernel exploit is out of its reach; keep the kernel patched and,
   for hostile workloads, run it inside stronger isolation too
   ([threat-model.md](threat-model.md)).
+- `rk run` governs any process started that way, with no per-tool
+  integration needed: Claude Code, Codex, OpenCode, Aider and similar
+  CLI-based coding agents are already covered the same way any other
+  command is, since enforcement happens at the kernel syscall boundary, not
+  inside the tool. The one real limit follows from the same fact: a
+  platform that executes an agent's tool calls on its own remote servers,
+  rather than locally on this kernel, is out of reach by construction, not
+  a gap to close later.

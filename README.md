@@ -90,6 +90,15 @@ flowchart LR
     cgroup -. "looked up per syscall" .-> maps
 ```
 
+`rk run --profile X -- <command>` governs any process started that way,
+with no per-tool integration: Claude Code, Codex, OpenCode, Aider and
+similar CLI-based coding agents are all already covered, the same way any
+other command is. The one real limit: enforcement happens in the kernel
+the command actually runs on, so a platform that executes an agent's tool
+calls on its own remote servers rather than locally is out of reach by
+construction, not a missing feature
+([docs/agents.md](docs/agents.md#limits-to-tell-the-user)).
+
 Kernel programs are C with libbpf CO-RE, loaded by a Rust sensor that pins
 them so they keep enforcing when it restarts. Details:
 [architecture](docs/architecture.md), [decisions](docs/decisions/README.md),
@@ -149,6 +158,14 @@ pass/fail script. First exec and connect overhead numbers come from this
 scenario too (a noisy CI VM, not real drone hardware):
 [scenarios/drone](scenarios/drone), [workflow](.github/workflows/drone-sim.yml).
 
+A second one, narrower and meant to be rerun by anyone who doubts a
+containment claim: the [Escape Gauntlet](scenarios/escape-gauntlet), six
+realistic agent-escape attempts (a swapped allow-listed binary, fileless
+`memfd` exec, a credential read through a symlink, an unusual transport
+used to dodge the network allowlist, and more), each run with and without
+enforcement so the attack's realness and the block are both checked, not
+asserted.
+
 ## Quick start
 
 On a host with kernel 5.15 or newer:
@@ -187,6 +204,12 @@ every file signed with Sigstore and carrying SLSA provenance and an SBOM;
 | 6.12 LTS | network, exec, files, self-protection |
 | 6.18 | network, exec, files, self-protection |
 
+Runs on WSL2 too, including full exec/file/network enforcement, not just
+network-only: checked directly against a current Microsoft WSL2 kernel
+build, which ships `CONFIG_BPF_LSM=y` by default. `rk doctor` gives
+WSL2-specific fixes (`.wslconfig`, not GRUB) when something needs enabling;
+see [docs/install.md#wsl2](docs/install.md#wsl2).
+
 Exec, file and self-protection rules need BPF LSM (`lsm=...,bpf`); without it
 only network rules are enforced, and `rk doctor` says so. The kernel suites run
 on x86_64; arm64 is built and unit-tested. Details:
@@ -199,7 +222,7 @@ on x86_64; arm64 is built and unit-tested. Details:
 | [Set up with a coding agent](docs/agents.md) | `install.sh`, `rk init`, `rk policy suggest`, step by step |
 | [Install, upgrade, remove](docs/install.md) | packages, systemd, Kubernetes, `rk doctor` |
 | [Policy reference](docs/policy.md) | profiles, network, exec, files, bindings, rollout |
-| [Audit log](docs/audit.md) | format, verification, OCSF fields |
+| [Audit log](docs/audit.md) | format, verification, OCSF fields, signed PDF compliance reports (`rk audit export`) |
 | [Architecture](docs/architecture.md) and [ADRs](docs/decisions/README.md) | how it is built and why |
 | [Containment scorecard](docs/scorecard.md) | what a misbehaving agent tries, what is contained, what is not yet |
 | [Threat model](docs/threat-model.md) | what it protects against, and what it does not |
