@@ -14,10 +14,16 @@ updates:
       # Pinned to exactly what slh-dsa 0.1.0 was written against
       # (docs/design/phase-17.md §4.5/§8 decision 3): a newer signature
       # (a real 3.0.0 superseded the 2.3.0-pre.* train) or rand_core (0.9+
-      # renamed CryptoRngCore) fails to compile against it.
+      # renamed CryptoRngCore) fails to compile against it. slh-dsa 0.2.0
+      # itself moved to a newer pkcs8/der that needs that newer signature
+      # train too (SecretDocument/Document don't exist at our pinned
+      # version), so it's pinned here as well until the whole PQC stack
+      # is bumped together.
       - dependency-name: "signature"
       - dependency-name: "rand_core"
         versions: [">= 0.7"]
+      - dependency-name: "slh-dsa"
+        versions: [">= 0.2.0"]
     groups:
       cargo:
         patterns: ["*"]
