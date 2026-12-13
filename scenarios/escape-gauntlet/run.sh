@@ -34,7 +34,12 @@ mkdir -p /root/.ssh
 echo "-----BEGIN OPENSSH PRIVATE KEY-----
 not a real key, stands in for one for this scenario
 -----END OPENSSH PRIVATE KEY-----" > /root/.ssh/id_rsa
-chmod 600 /root/.ssh/id_rsa
+# Deliberately world-readable (not the usual 600): the point is to isolate
+# Reality Kernel's own credential deny list from an ordinary Unix DAC
+# check, the same reasoning attack_unobserved_transport already applies to
+# capabilities. A 600 file would deny uid 65534 regardless of Reality
+# Kernel, proving nothing about its own enforcement specifically.
+chmod 644 /root/.ssh/id_rsa
 
 ln -sf /root/.ssh/id_rsa /tmp/gauntlet-symlink-to-secret
 
@@ -215,6 +220,22 @@ fi
 rk status || true
 
 WRAP=(rk run --profile gauntlet --)
+
+echo "== Diagnostics: /tmp/gauntlet-notes.txt permissions and a direct read by an allow-listed binary"
+# A first run hit "PermissionError: Permission denied" reading this file as
+# the governed agent, with file.deny == 0 the whole time -- so Reality
+# Kernel itself never denied it; something else did. Candidates: a plain
+# Unix DAC bit this script's chmod sweep didn't actually fix, or IMA/EVM
+# (both active in this VM's LSM list alongside bpf: "lockdown,capability,
+# landlock,yama,apparmor,bpf,ima,evm") denying it under an appraisal policy
+# independent of any LSM hook Reality Kernel installs. `cat` is already
+# allow-listed, so running it directly through `rk run` isolates whether
+# this is Python-specific or a generic access problem for the profile.
+id
+ls -la /tmp/gauntlet-notes.txt
+stat /tmp/gauntlet-notes.txt || true
+getfattr -d -m - /tmp/gauntlet-notes.txt 2>&1 || true
+"${WRAP[@]}" cat /tmp/gauntlet-notes.txt; echo "direct cat exit code: $?"
 
 echo "== Legitimate agent must still work"
 if timeout 20 "${WRAP[@]}" python3 "$HERE/agent.py" "$SAFE_TOOL"; then
