@@ -391,6 +391,55 @@ pub fn decision(d: &Decision<'_>) -> Value {
     r
 }
 
+/// An OCSF Process Activity record for an agent terminated by
+/// maximum-runtime enforcement.
+#[allow(clippy::too_many_arguments)]
+pub fn runtime_timeout(
+    time_ms: i64,
+    hostname: &str,
+    version: &str,
+    agent_id: &str,
+    pid: u32,
+    profile: &str,
+    session: Option<&str>,
+    cgroup_id: u64,
+) -> Value {
+    let mut record = json!({
+        "class_uid": 1007,
+        "class_name": "Process Activity",
+        "category_uid": 1,
+        "category_name": "System Activity",
+        "activity_id": 99,
+        "activity_name": "Tamper",
+        "type_uid": 100799,
+        "type_name": "Process Activity: Tamper",
+        "time": time_ms,
+        "severity_id": 4,
+        "severity": "High",
+        "metadata": metadata(version),
+        "device": device(hostname),
+        "actor": {
+            "process": { "pid": pid }
+        },
+        "process": { "pid": pid },
+        "unmapped": {
+            "rk": {
+                "event": "runtime_timeout",
+                "agent_id": agent_id,
+                "profile": profile,
+                "session": session,
+                "cgroup_id": cgroup_id
+            }
+        }
+    });
+
+    if let Some(session) = session {
+        record["actor"]["session"] = json!({ "uid": session });
+    }
+
+    record
+}
+
 /// An Application Error record stating that decision events were lost
 /// (docs/design/phase-9.md §3.4, decision 2). `kernel` counts events the
 /// kernel could not emit; `channel` those the userspace pipeline dropped.

@@ -405,7 +405,7 @@ fn probe_control(profile: &str) -> Result<()> {
     refused_as_governed(
         &format!("run --profile {profile}"),
         client()?
-            .run(profile, None, None, &cmd, &[])
+            .run(profile, None, None, None, &cmd, &[])
             .map(|code| format!("relaunched, exit {code}")),
     )?;
     refused_as_governed("status", client()?.status().map(|s| format!("{s:?}")))?;

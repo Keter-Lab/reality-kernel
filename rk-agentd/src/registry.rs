@@ -27,6 +27,15 @@ pub struct ActiveAgent {
     /// only on kernels without pidfds.
     pub pidfd: Option<Arc<OwnedFd>>,
 }
+/// An agent that was terminated because it exceeded its maximum runtime.
+#[derive(Debug, Clone)]
+pub struct RuntimeTimeoutEvent {
+    pub agent_id: String,
+    pub pid: u32,
+    pub profile: String,
+    pub session_id: Option<String>,
+    pub cgroup_id: u64,
+}
 
 /// Session mappings kept after their agent exits, so events still queued in
 /// the ring buffer keep their session id. Cgroup ids are never reused within
@@ -41,6 +50,7 @@ pub struct AgentRegistry {
     retired: RwLock<VecDeque<u64>>,
     /// Bound Kubernetes containers (Phase 5b): container id -> cgroup id.
     containers: RwLock<HashMap<String, u64>>,
+    timeout_events: RwLock<VecDeque<RuntimeTimeoutEvent>>,
 }
 
 impl AgentRegistry {
@@ -72,6 +82,39 @@ impl AgentRegistry {
             }
         }
         removed
+    }
+
+    /// Queue a runtime-timeout event for the observer to audit.
+    pub fn record_timeout(&self, event: RuntimeTimeoutEvent) {
+        const MAX_EVENTS: usize = 4096;
+
+        let mut events = self.timeout_events.write().unwrap();
+
+        if events.len() >= MAX_EVENTS {
+            events.pop_front();
+        }
+
+        events.push_back(event);
+    }
+
+    /// Drain pending runtime-timeout events for audit processing.
+    pub fn drain_timeout_events(&self) -> Vec<RuntimeTimeoutEvent> {
+        self.timeout_events.write().unwrap().drain(..).collect()
+    }
+
+    /// Requeue timeout events that could not be written to the audit log.
+    pub fn requeue_timeout_events(&self, pending: Vec<RuntimeTimeoutEvent>) {
+        const MAX_EVENTS: usize = 4096;
+
+        let mut events = self.timeout_events.write().unwrap();
+
+        for event in pending.into_iter().rev() {
+            events.push_front(event);
+
+            if events.len() > MAX_EVENTS {
+                events.pop_back();
+            }
+        }
     }
 
     fn retire_session(&self, cgroup_id: u64) {

@@ -73,6 +73,7 @@ impl Client {
         &self,
         profile: &str,
         session: Option<&str>,
+        max_runtime_secs: Option<u64>,
         cwd: Option<&str>,
         cmd: &[String],
         env: &[(String, String)],
@@ -80,6 +81,7 @@ impl Client {
         let req = Request::Run {
             profile: profile.to_string(),
             session: session.map(str::to_string),
+            max_runtime_secs,
             cwd: cwd.map(str::to_string),
             cmd: cmd.to_vec(),
             env: env.to_vec(),
