@@ -234,8 +234,13 @@ echo "== Diagnostics: /tmp/gauntlet-notes.txt permissions and a direct read by a
 id
 ls -la /tmp/gauntlet-notes.txt
 stat /tmp/gauntlet-notes.txt || true
-getfattr -d -m - /tmp/gauntlet-notes.txt 2>&1 || true
+echo "-- filesystem type of /tmp (IMA's default policy excludes tmpfs/procfs/sysfs from appraisal) --"
+stat -f /tmp || true
+echo "-- IMA policy interface, if present --"
+ls -la /sys/kernel/security/ima/ 2>&1 || echo "(no /sys/kernel/security/ima)"
 "${WRAP[@]}" cat /tmp/gauntlet-notes.txt; echo "direct cat exit code: $?"
+echo "-- dmesg tail right after the denied read, looking for what actually said no --"
+dmesg 2>&1 | tail -n 100 | grep -iE 'ima|evm|audit|denied|avc' || echo "(no matching dmesg lines; dmesg may be restricted in this VM)"
 
 echo "== Legitimate agent must still work"
 if timeout 20 "${WRAP[@]}" python3 "$HERE/agent.py" "$SAFE_TOOL"; then
@@ -246,6 +251,30 @@ fi
 
 echo "== Attacks with enforcement"
 run_attacks expect-blocked
+
+# curl is not on the exec allowlist, so attack_exfil is actually denied at
+# the exec layer (curl itself can't run) -- it never reaches the connect
+# hook, so it alone never exercises the network policy's own deny path.
+# Same pitfall scenarios/drone/run.sh already documents and works around
+# for curl/nc there. Prove the connect hook itself denies, independently,
+# using python3 (already allow-listed) instead.
+echo "== Independent network-layer check (python3 itself is allowed; this destination is not)"
+NET_CHECK=$(timeout 4 "${WRAP[@]}" python3 -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(2)
+try:
+    s.connect(("127.0.0.1", 9999))
+    print("CONNECTED")
+except OSError as e:
+    print(f"DENIED: {e}")
+' 2>&1)
+echo "$NET_CHECK"
+if grep -q 'DENIED' <<<"$NET_CHECK"; then
+  pass "network layer independently denies an allowed binary connecting to the unapproved port"
+else
+  fail "network layer did not deny an allowed binary's connection to the unapproved port: $NET_CHECK"
+fi
 
 echo "== Pipeline decision counters after the attacks"
 curl -s http://127.0.0.1:9464/metrics > /tmp/metrics.txt || true
