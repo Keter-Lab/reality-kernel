@@ -47,3 +47,10 @@ ipnet = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+# rk audit export: PDF compliance reports. Built with the PDF standard 14
+# fonts (Helvetica), not an embedded font file, so there is no font asset to
+# bundle or license. default-features off: printpdf's default "html" feature
+# pulls in azul-layout for HTML/table rendering (unused here) and its own
+# dependency on MPL-2.0-licensed azul-simplecss, which deny.toml does not
+# allow.
+printpdf = { version = "0.13", default-features = false }

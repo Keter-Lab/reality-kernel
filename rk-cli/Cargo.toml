@@ -20,3 +20,5 @@ rk-agentd = { path = "../rk-agentd" }
 rk-audit = { path = "../rk-audit" }
 rk-policy = { path = "../rk-policy" }
 toml.workspace = true
+printpdf.workspace = true
+hex.workspace = true
