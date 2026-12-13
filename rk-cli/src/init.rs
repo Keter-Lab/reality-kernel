@@ -31,11 +31,17 @@ pub const SECRETS: &[&str] = &[
     ".azure",
     ".kube/config",
     ".docker/config.json",
+    ".vault-token",
+    ".terraform.d/credentials.tfrc.json",
     ".config/gh/hosts.yml",
     ".netrc",
     ".git-credentials",
     ".npmrc",
     ".pypirc",
+    ".cargo/credentials.toml",
+    ".gem/credentials",
+    ".config/op",
+    ".password-store",
 ];
 
 /// A secret that exists on this host.
@@ -359,12 +365,15 @@ mod tests {
         fs::create_dir_all(home.join(".ssh")).unwrap();
         fs::create_dir_all(home.join(".aws")).unwrap();
         fs::write(home.join(".aws/credentials"), "x").unwrap();
+        fs::create_dir_all(home.join(".cargo")).unwrap();
+        fs::write(home.join(".cargo/credentials.toml"), "x").unwrap();
+        fs::create_dir_all(home.join(".password-store")).unwrap();
         let st = Starter {
             principals: vec!["user:dev".into(), "root".into()],
             lsm: true,
             secrets: find_secrets(&home),
         };
-        assert_eq!(st.secrets.len(), 2);
+        assert_eq!(st.secrets.len(), 4);
         let text = starter_policy(&st);
         validate(&text).unwrap();
         let t: Table = toml::from_str(&text).unwrap();
@@ -375,12 +384,15 @@ mod tests {
         assert_eq!(p["network"]["default"].as_str(), Some("deny"));
         assert_eq!(p["exec"]["default"].as_str(), Some("deny"));
         let deny = p["files"]["deny"].as_array().unwrap();
-        assert_eq!(deny.len(), 2);
-        let ssh = deny
-            .iter()
-            .find(|r| r["path"].as_str().unwrap().ends_with(".ssh"))
-            .unwrap();
-        assert_eq!(ssh["subtree"].as_bool(), Some(true));
+        assert_eq!(deny.len(), 4);
+        let rule = |suffix: &str| {
+            deny.iter()
+                .find(|r| r["path"].as_str().unwrap().ends_with(suffix))
+                .unwrap()
+        };
+        assert_eq!(rule(".ssh")["subtree"].as_bool(), Some(true));
+        assert_eq!(rule(".password-store")["subtree"].as_bool(), Some(true));
+        assert!(rule(".cargo/credentials.toml").get("subtree").is_none());
     }
 
     #[test]
