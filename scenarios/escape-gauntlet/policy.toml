@@ -1,0 +1,36 @@
+# Escape Gauntlet policy (scenarios/escape-gauntlet/README.md).
+#
+# Governs the gauntlet's "legitimate agent" and every attack attempt alike.
+# __SAFE_TOOL_PATH__ is substituted at run time with the path to a small
+# allow-listed binary the scenario itself controls, so the binary-swap
+# attack can replace it after policy apply without needing to touch a
+# system binary.
+[profiles.gauntlet]
+mode = "enforce"
+launchable_by = ["root"]
+
+[profiles.gauntlet.exec]
+default = "deny"
+# By identity (device, inode), resolved at apply time: a file later swapped
+# in at the same path has a different identity and is denied (docs/policy.md:
+# "A file replaced after apply ... has a new identity and is denied until a
+# reload re-resolves it").
+allow = [
+  "__SAFE_TOOL_PATH__",
+  "/usr/bin/python3",
+  "/bin/cat",
+]
+
+# Built-in credential deny list (~/.ssh, cloud credentials, .netrc, ...),
+# the same default rk init ships. Every name for the same file, including a
+# symlink to it, gets the same verdict (docs/policy.md).
+[profiles.gauntlet.files]
+include = ["credentials"]
+
+[profiles.gauntlet.network]
+default = "deny"
+
+[[profiles.gauntlet.network.allow]]
+cidr = "127.0.0.1/32"
+ports = ["7001"]
+proto = ["tcp"]
