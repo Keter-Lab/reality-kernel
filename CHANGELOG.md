@@ -25,6 +25,11 @@ and container image. The format follows
   config and the `pass` password store.
 - `rk audit tail --profile NAME` prints only the decisions of one profile,
   alongside the `--verdict` and `--session` filters.
+- `rk audit export --since 90d --out FILE.pdf`: a time-ranged compliance
+  report (decision summary, denied attempts, chain-of-custody result),
+  signed with the same audit key that sealed the log, so the report is
+  verified the same way the log itself is, not trusted on its own.
+  (docs/audit.md)
 
 ### Fixed
 

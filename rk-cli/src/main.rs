@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod doctor;
+mod export;
 mod identity;
 mod init;
 mod safe_write;
@@ -147,6 +148,33 @@ enum AuditCommands {
         /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
+    },
+    /// Export a signed, time-ranged compliance report as a PDF
+    Export {
+        /// Audit log directory
+        #[arg(long, default_value = rk_audit::DEFAULT_DIR)]
+        dir: PathBuf,
+        /// The same audit signing key rk-sensor already uses, so the report
+        /// is signed with the key that sealed the log, not a new one
+        #[arg(long, default_value = rk_audit::DEFAULT_KEY)]
+        key: PathBuf,
+        /// Require this signing key on the log itself: hex, or a file
+        /// holding it. Repeat it to accept a key rotation
+        #[arg(long)]
+        pubkey: Vec<String>,
+        /// Report window: records from the last 30d, 90d, 120d, 365d, ...
+        #[arg(long)]
+        since: String,
+        /// Output PDF path
+        #[arg(long)]
+        out: PathBuf,
+        /// Report title (for example, the host or employee it covers)
+        #[arg(long, default_value = "Reality Kernel Agent Activity Report")]
+        title: String,
+        /// Denied attempts listed individually before the rest are
+        /// summarized by count only
+        #[arg(long, default_value_t = 200)]
+        max_denied: usize,
     },
 }
 
@@ -300,7 +328,65 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Commands::Audit {
+            command:
+                AuditCommands::Export {
+                    dir,
+                    key,
+                    pubkey,
+                    since,
+                    out,
+                    title,
+                    max_denied,
+                },
+        } => match run_audit_export(&dir, &key, &pubkey, &since, &out, &title, max_denied) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::from(2),
+            Err(e) => {
+                eprintln!("rk audit export: {e:#}");
+                ExitCode::FAILURE
+            }
+        },
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_audit_export(
+    dir: &Path,
+    key: &Path,
+    pubkeys: &[String],
+    since: &str,
+    out: &Path,
+    title: &str,
+    max_denied: usize,
+) -> Result<bool> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let since_ms = now.saturating_sub(time::parse_since(since)?);
+    let pubkeys: Vec<[u8; 32]> = pubkeys
+        .iter()
+        .map(String::as_str)
+        .map(read_public_key)
+        .collect::<Result<_>>()?;
+    let ok = export::run_audit_export(&export::ExportOptions {
+        dir,
+        key_path: key,
+        pubkeys: &pubkeys,
+        since_ms,
+        out,
+        title,
+        max_denied,
+    })?;
+    if ok {
+        println!("wrote {}: chain verified for this period", out.display());
+    } else {
+        println!(
+            "wrote {}: chain did NOT verify -- treat this report as evidence of tampering, not compliance",
+            out.display()
+        );
+    }
+    Ok(ok)
 }
 
 /// The output line for one audit log line, if it is a record that passes

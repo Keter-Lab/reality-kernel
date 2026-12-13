@@ -97,6 +97,40 @@ only. A line per decision is available for debugging with
 audit log already records every decision and, on a busy host, that many lines
 would exceed journald's rate limit.
 
+## Compliance reports
+
+```console
+$ rk audit export --since 90d --out activity-report.pdf
+wrote activity-report.pdf: chain verified for this period
+```
+
+`rk audit export` reads the same signed, hash-chained log `rk audit verify`
+already checks, and writes a PDF covering a time window: a summary of
+decisions by type and verdict, every denied attempt in the window (profile,
+activity, target), and the chain-of-custody result. The report is not
+asked to be trusted on its own: it is signed with the same audit key that
+sealed the log (`--key`, default `/var/lib/rk/audit.key`), and the PDF
+prints the signing key id, the public key and the signature, so a reader
+verifies the report the same way they would verify the log itself, not a
+separate, unverifiable claim.
+
+Options, mirroring `rk audit verify` and `rk audit tail`:
+- `--since <DURATION>`: the report window, `30d`, `90d`, `120d`, `365d`, ...
+  (same parser as `rk audit tail --since`)
+- `--pubkey <KEY>`: require the log itself to be signed by this key (repeat
+  across a key rotation); without it, the key named in the oldest segment
+  present is taken on trust, same as `rk audit verify`
+- `--title <TEXT>`: a header line, for example the host or the person the
+  report covers
+- `--max-denied <N>` (default 200): denied attempts listed individually
+  before the rest are folded into a count only, so a window with many
+  denials still produces a report of a reasonable length
+
+A report whose chain does not verify is still written, not silently
+dropped: it says so plainly (`chain did NOT verify`) and exits 2, the same
+exit code `rk audit verify` uses for a tampering finding. A compliance
+report that hid a tampering finding would be worse than one that states it.
+
 ## File format
 
 A segment is JSON Lines. It starts with a header line, then holds records,
