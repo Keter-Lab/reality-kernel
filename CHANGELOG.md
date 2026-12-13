@@ -42,6 +42,15 @@ and container image. The format follows
   new sensor now beats the old set's heartbeat until the old set is removed.
   (An aborted upgrade still fails closed until a sensor runs again, as
   designed.)
+- `rk doctor`'s `bpf_lsm` check gives correct, WSL2-specific advice instead of
+  desktop-Linux advice that cannot work there. WSL2 has no GRUB, so the fix
+  for "BPF not in the LSM list" now points at `.wslconfig`'s
+  `kernelCommandLine` instead of `GRUB_CMDLINE_LINUX`/`update-grub`, which
+  previously told a WSL2 user to edit a file that does nothing there. And
+  "cannot read /sys/kernel/security/lsm" now notes that WSL2's minimal init
+  commonly just doesn't mount `securityfs`, rather than reading as if the
+  kernel lacks BPF-LSM support (a real WSL2 kernel checked while writing this
+  has `CONFIG_BPF_LSM=y` and `bpf` in its own default LSM list).
 
 ### Security
 

@@ -188,15 +188,34 @@ fn kernel_config(h: &Host, release: &str) -> Check {
     }
 }
 
+/// WSL2's kernel identifies itself in `/proc/version` (the same signal
+/// `is-wsl`-style tools use); checked because WSL2 has no GRUB, so the
+/// desktop-Linux fix below is actively wrong advice there, and because WSL2
+/// commonly ships BPF-LSM already compiled in but boots without
+/// `securityfs` mounted, which is a one-line fix, not a sign the kernel
+/// lacks support.
+fn is_wsl(h: &Host) -> bool {
+    h.read("/proc/version")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("microsoft"))
+}
+
 fn bpf_lsm(h: &Host) -> Check {
+    let wsl = is_wsl(h);
     match h.read("/sys/kernel/security/lsm") {
         Some(list) if list.split(',').any(|l| l.trim() == "bpf") => {
             check("bpf_lsm", Status::Ok, format!("active ({list})"), None)
         }
         Some(list) => {
-            let fix = format!(
-                "add `lsm={list},bpf` to the kernel command line (GRUB_CMDLINE_LINUX in /etc/default/grub, then update-grub or grub2-mkconfig) and reboot"
-            );
+            let fix = if wsl {
+                "WSL2 has no GRUB: add `kernelCommandLine = lsm=<the list above>,bpf` under \
+                 `[wsl2]` in `%UserProfile%\\.wslconfig` on Windows, then `wsl --shutdown` and \
+                 restart your distro"
+                    .to_string()
+            } else {
+                format!(
+                    "add `lsm={list},bpf` to the kernel command line (GRUB_CMDLINE_LINUX in /etc/default/grub, then update-grub or grub2-mkconfig) and reboot"
+                )
+            };
             check(
                 "bpf_lsm",
                 Status::Warn,
@@ -204,6 +223,14 @@ fn bpf_lsm(h: &Host) -> Check {
                 Some(fix.as_str()),
             )
         }
+        None if wsl => check(
+            "bpf_lsm",
+            Status::Warn,
+            "cannot read /sys/kernel/security/lsm: securityfs is not mounted, which is common \
+             on WSL2 (its minimal init doesn't mount it the way a full distro's init does) and \
+             does not mean BPF-LSM is unsupported",
+            Some("mount -t securityfs securityfs /sys/kernel/security"),
+        ),
         None => check(
             "bpf_lsm",
             Status::Warn,
@@ -478,6 +505,50 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("lsm=lockdown,capability,yama,apparmor,bpf"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// WSL2 has no GRUB: the desktop-Linux fix (edit GRUB_CMDLINE_LINUX,
+    /// update-grub) is not just unhelpful there, it is wrong advice that
+    /// cannot work, since WSL2 boots the kernel some other way entirely.
+    #[test]
+    fn missing_bpf_on_wsl2_gets_wslconfig_advice_not_grub() {
+        let root = healthy("wsl-missing-bpf");
+        fs::write(
+            root.join("sys/kernel/security/lsm"),
+            "lockdown,capability,yama,apparmor\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("proc/version"),
+            "Linux version 6.18.58.1-microsoft-standard-WSL2 ...\n",
+        )
+        .unwrap();
+        let r = run_checks(&Host::new(&root), "6.12.0");
+        let c = r.checks.iter().find(|c| c.name == "bpf_lsm").unwrap();
+        assert_eq!(c.status, Status::Warn);
+        let fix = c.fix.as_deref().unwrap();
+        assert!(fix.contains(".wslconfig"));
+        assert!(!fix.contains("grub"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// WSL2's minimal init doesn't mount securityfs the way a full distro's
+    /// init does; a bare "cannot read, securityfs not mounted?" warning
+    /// could read as "this kernel doesn't support it" when it does.
+    #[test]
+    fn unreadable_lsm_on_wsl2_says_it_may_just_be_unmounted() {
+        let root = healthy("wsl-no-securityfs");
+        fs::remove_file(root.join("sys/kernel/security/lsm")).unwrap();
+        fs::write(
+            root.join("proc/version"),
+            "Linux version 6.18.58.1-microsoft-standard-WSL2 ...\n",
+        )
+        .unwrap();
+        let r = run_checks(&Host::new(&root), "6.12.0");
+        let c = r.checks.iter().find(|c| c.name == "bpf_lsm").unwrap();
+        assert_eq!(c.status, Status::Warn);
+        assert!(c.detail.to_ascii_lowercase().contains("wsl2"));
         let _ = fs::remove_dir_all(&root);
     }
 
