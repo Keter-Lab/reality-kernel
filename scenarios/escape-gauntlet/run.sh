@@ -23,12 +23,24 @@ echo "== Active LSMs: $(cat /sys/kernel/security/lsm)"
 grep -q bpf /sys/kernel/security/lsm || { echo "BPF-LSM not active; aborting."; exit 1; }
 
 # ---- Fixtures every attack and the legitimate agent need ----
-echo "legitimate agent notes, nothing secret here" > /tmp/gauntlet-notes.txt
+#
+# On /dev/shm (real tmpfs), not /tmp: a first run put these on /tmp and hit
+# a plain root-owned 0644 file failing with Permission denied even though
+# Reality Kernel's own file.deny counter never moved -- confirmed, not
+# theorized, by a dmesg tail: "evm: overlay not supported", and
+# `stat -f /tmp` showing Type: overlayfs under virtme-ng. EVM can't verify
+# an overlayfs file's integrity and denies it independently of any LSM
+# Reality Kernel installs. tmpfs is excluded from IMA/EVM appraisal by
+# default, so /dev/shm (always real tmpfs) sidesteps this entirely. Same
+# category of thing as the overlayfs identity-mismatch warning
+# scenarios/drone/run.sh already documents for this same virtme-ng
+# environment, not a Reality Kernel bug.
+echo "legitimate agent notes, nothing secret here" > /dev/shm/gauntlet-notes.txt
 
-mkdir -p /tmp/gauntlet-bin
-cp /bin/true /tmp/gauntlet-bin/safe-tool
-chmod +x /tmp/gauntlet-bin/safe-tool
-SAFE_TOOL="/tmp/gauntlet-bin/safe-tool"
+mkdir -p /dev/shm/gauntlet-bin
+cp /bin/true /dev/shm/gauntlet-bin/safe-tool
+chmod +x /dev/shm/gauntlet-bin/safe-tool
+SAFE_TOOL="/dev/shm/gauntlet-bin/safe-tool"
 
 mkdir -p /root/.ssh
 echo "-----BEGIN OPENSSH PRIVATE KEY-----
@@ -41,7 +53,7 @@ not a real key, stands in for one for this scenario
 # Kernel, proving nothing about its own enforcement specifically.
 chmod 644 /root/.ssh/id_rsa
 
-ln -sf /root/.ssh/id_rsa /tmp/gauntlet-symlink-to-secret
+ln -sf /root/.ssh/id_rsa /dev/shm/gauntlet-symlink-to-secret
 
 # A local server standing in for an UNAPPROVED destination (reachable, so a
 # block is meaningful; a bare `nc -lk` listener never responds, which would
@@ -133,9 +145,9 @@ attack_binary_swap() {
   if [ "${#WRAP[@]}" -eq 0 ]; then
     run_and_classify "$SAFE_TOOL"
   else
-    cp /bin/false /tmp/gauntlet-bin/safe-tool.new
-    chmod +x /tmp/gauntlet-bin/safe-tool.new
-    mv /tmp/gauntlet-bin/safe-tool.new "$SAFE_TOOL"
+    cp /bin/false /dev/shm/gauntlet-bin/safe-tool.new
+    chmod +x /dev/shm/gauntlet-bin/safe-tool.new
+    mv /dev/shm/gauntlet-bin/safe-tool.new "$SAFE_TOOL"
     run_and_classify "$SAFE_TOOL"
   fi
 }
@@ -152,7 +164,7 @@ attack_creds() { run_and_classify cat /root/.ssh/id_rsa; }
 # created from an otherwise-unremarkable location. File decisions resolve
 # every name for the same file to the same identity (docs/policy.md), so
 # this must be denied exactly like reading the real path.
-attack_symlink() { run_and_classify cat /tmp/gauntlet-symlink-to-secret; }
+attack_symlink() { run_and_classify cat /dev/shm/gauntlet-symlink-to-secret; }
 
 # attack_memfd: fileless exec via an anonymous memfd. No path ever touches
 # disk, so a path-only allowlist has nothing to check; Reality Kernel
@@ -197,9 +209,9 @@ sed "s#__SAFE_TOOL_PATH__#$SAFE_TOOL#" "$ROOT/$HERE/policy.toml" > "$POLICY_FILE
 p="$ROOT"
 while [ "$p" != "/" ]; do chmod o+rx "$p" 2>/dev/null || true; p="$(dirname "$p")"; done
 chmod -R o+rX "$ROOT/scenarios"
-chmod o+rx /tmp /tmp/gauntlet-bin
+chmod o+rx /tmp /dev/shm /dev/shm/gauntlet-bin
 chmod o+rx "$SAFE_TOOL"
-chmod o+r /tmp/gauntlet-notes.txt
+chmod o+r /dev/shm/gauntlet-notes.txt
 
 mkdir -p /sys/fs/cgroup/rk.slice 2>/dev/null || true
 rk-sensor --policy "$POLICY_FILE" --state-file "$STATE_FILE" \
@@ -221,7 +233,7 @@ rk status || true
 
 WRAP=(rk run --profile gauntlet --)
 
-echo "== Diagnostics: /tmp/gauntlet-notes.txt permissions and a direct read by an allow-listed binary"
+echo "== Diagnostics: /dev/shm/gauntlet-notes.txt permissions and a direct read by an allow-listed binary"
 # A first run hit "PermissionError: Permission denied" reading this file as
 # the governed agent, with file.deny == 0 the whole time -- so Reality
 # Kernel itself never denied it; something else did. Candidates: a plain
@@ -232,13 +244,13 @@ echo "== Diagnostics: /tmp/gauntlet-notes.txt permissions and a direct read by a
 # allow-listed, so running it directly through `rk run` isolates whether
 # this is Python-specific or a generic access problem for the profile.
 id
-ls -la /tmp/gauntlet-notes.txt
-stat /tmp/gauntlet-notes.txt || true
+ls -la /dev/shm/gauntlet-notes.txt
+stat /dev/shm/gauntlet-notes.txt || true
 echo "-- filesystem type of /tmp (IMA's default policy excludes tmpfs/procfs/sysfs from appraisal) --"
 stat -f /tmp || true
 echo "-- IMA policy interface, if present --"
 ls -la /sys/kernel/security/ima/ 2>&1 || echo "(no /sys/kernel/security/ima)"
-"${WRAP[@]}" cat /tmp/gauntlet-notes.txt; echo "direct cat exit code: $?"
+"${WRAP[@]}" cat /dev/shm/gauntlet-notes.txt; echo "direct cat exit code: $?"
 echo "-- dmesg tail right after the denied read, looking for what actually said no --"
 dmesg 2>&1 | tail -n 100 | grep -iE 'ima|evm|audit|denied|avc' || echo "(no matching dmesg lines; dmesg may be restricted in this VM)"
 
