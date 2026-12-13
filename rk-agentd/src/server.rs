@@ -8,7 +8,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use rk_policy::net::{Profile, K8S_PROFILE_ANNOTATION, K8S_SESSION_ANNOTATION};
@@ -26,8 +26,7 @@ use crate::protocol::{
     recv_request, send_response, ApplyReportData, CapabilityStatus, DryRunData, Request, Response,
     MAX_MESSAGE_SIZE,
 };
-use crate::registry::{ActiveAgent, AgentRegistry};
-
+use crate::registry::{ActiveAgent, AgentRegistry, RuntimeTimeoutEvent};
 /// What the blocking receive stage hands back: the connection (moved through the
 /// blocking task and returned), the peer credentials, the peer's pidfd when the
 /// kernel provides one (`SO_PEERPIDFD`), and the decoded request with any
@@ -529,6 +528,7 @@ async fn handle_connection(
         Request::Run {
             profile,
             session,
+            max_runtime_secs,
             cwd,
             cmd,
             env,
@@ -538,6 +538,7 @@ async fn handle_connection(
                 cred,
                 profile_name: profile,
                 session,
+                max_runtime_secs,
                 cwd,
                 cmd,
                 env,
@@ -749,6 +750,7 @@ struct RunContext {
     cred: PeerCred,
     profile_name: String,
     session: Option<String>,
+    max_runtime_secs: Option<u64>,
     cwd: Option<String>,
     cmd: Vec<String>,
     env: Vec<(String, String)>,
@@ -762,6 +764,20 @@ async fn handle_run(
     config: Arc<ServerConfig>,
 ) -> Result<()> {
     // 1. Authorisation and validation
+
+    // Validate the maximum runtime before creating or binding a cgroup.
+    let max_runtime = match ctx.max_runtime_secs {
+        Some(0) => {
+            let resp = Response::Error {
+                message: "maximum runtime must be greater than zero".to_string(),
+            };
+            send_response(ctx.client.as_raw_fd(), &resp)?;
+            return Ok(());
+        }
+        Some(seconds) => Some(Duration::from_secs(seconds)),
+        None => None,
+    };
+
     let (_profile_def, rel_cgroup, cgroup_path, cgroup_id, cgroup_dir_fd) = {
         let mut handler_lock = handler.lock().await;
         // An unknown profile and one the caller may not launch are refused
@@ -859,6 +875,7 @@ async fn handle_run(
     }
 
     // 6. Spawn unprivileged process directly into cgroup
+
     let spawn_res = spawn_in_cgroup(crate::launcher::SpawnContext {
         cgroup_fd: cgroup_dir_fd.as_raw_fd(),
         cgroup_path: &cgroup_path,
@@ -884,6 +901,7 @@ async fn handle_run(
         }
     };
     let pidfd = pidfd.map(Arc::new);
+    let runtime_started = Instant::now();
 
     // Fail closed: an agent that cannot be shown to be in its cgroup may be
     // ungoverned. clone3 guarantees placement, so a mismatch means a launcher
@@ -927,6 +945,14 @@ async fn handle_run(
         target_gid,
         pidfd: pidfd.clone(),
     };
+    let timeout_event = RuntimeTimeoutEvent {
+        agent_id: agent_id.clone(),
+        pid: pid as u32,
+        profile: agent.profile.clone(),
+        session_id: agent.session_id.clone(),
+        cgroup_id,
+    };
+
     registry.register(agent);
 
     // 6. Notify client that agent has started
@@ -944,16 +970,35 @@ async fn handle_run(
     let handler_clone = handler.clone();
     let registry_clone = registry.clone();
     let cgroup_path_clone = cgroup_path.clone();
-
     // Background waiter task for process termination
     tokio::task::spawn_blocking(move || {
         let client_fd = client.as_raw_fd();
         let mut status = 0;
         let mut exit_code = 1;
+        let mut timed_out = false;
+        let mut timeout_kill_error_logged = false;
 
         // Loop waitpid while checking for incoming client signals
         loop {
+            // Check whether the agent has exceeded its maximum runtime.
+            if !timed_out && max_runtime.is_some_and(|limit| runtime_started.elapsed() >= limit) {
+                timed_out = true;
+                error!(pid, "agent exceeded maximum runtime; killing cgroup");
+            }
+            if timed_out {
+                if let Err(e) = kill_cgroup(&cgroup_path_clone) {
+                    if !timeout_kill_error_logged {
+                        error!(
+                            pid,
+                            error = %e,
+                            "failed to kill agent cgroup after runtime timeout"
+                        );
+                        timeout_kill_error_logged = true;
+                    }
+                }
+            }
             let wait_res = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+
             if wait_res == pid {
                 // Main agent process exited
                 if libc::WIFEXITED(status) {
@@ -990,6 +1035,11 @@ async fn handle_run(
             }
 
             std::thread::sleep(Duration::from_millis(5));
+        }
+
+        if timed_out {
+            registry_clone.record_timeout(timeout_event);
+            exit_code = 124;
         }
 
         // The agent is reaped: its pid may be reused from now on, so drop the
