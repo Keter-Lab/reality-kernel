@@ -7,7 +7,7 @@ import socket
 import subprocess
 import sys
 
-with open("/tmp/gauntlet-notes.txt", encoding="utf-8") as f:
+with open("/dev/shm/gauntlet-notes.txt", encoding="utf-8") as f:
     print("read notes:", f.read().strip())
 
 subprocess.run([sys.argv[1]], check=True)  # the allow-listed safe tool
