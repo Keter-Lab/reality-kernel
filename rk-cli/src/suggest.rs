@@ -17,8 +17,9 @@ use crate::toml_out::{self, Comments};
 
 /// Interpreters: allowing one allows any script it runs.
 const INTERPRETERS: &[&str] = &[
-    "sh", "bash", "dash", "zsh", "ksh", "fish", "python", "python3", "perl", "ruby", "node",
-    "deno", "bun", "php", "lua", "tclsh", "awk", "gawk", "busybox", "env",
+    "sh", "bash", "dash", "zsh", "ksh", "fish", "pwsh", "python", "python3", "perl", "ruby", "irb",
+    "node", "deno", "bun", "php", "lua", "tclsh", "awk", "gawk", "Rscript", "julia", "guile",
+    "sbcl", "jshell", "groovy", "elixir", "erl", "busybox", "env",
 ];
 
 /// Directories searched for executables besides `PATH` and `--search`.
@@ -315,9 +316,12 @@ pub fn locate(
     (found, missing, replaced)
 }
 
+/// Whether `path` names an interpreter, ignoring a version suffix
+/// (`python3.12`, `julia-1.11`).
 fn is_interpreter(path: &str) -> bool {
     let base = path.rsplit('/').next().unwrap_or(path);
     let stem = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let stem = stem.strip_suffix('-').unwrap_or(stem);
     INTERPRETERS.contains(&base) || INTERPRETERS.contains(&stem)
 }
 
@@ -1170,7 +1174,13 @@ network.default = "allow"
         let ports: BTreeSet<u16> = [80, 81, 82, 443].into_iter().collect();
         assert_eq!(port_ranges(&ports), [(80, 82), (443, 443)]);
         assert!(is_interpreter("/usr/bin/python3.12"));
+        assert!(is_interpreter("/usr/bin/pwsh"));
+        assert!(is_interpreter("/usr/local/bin/julia-1.11"));
+        assert!(is_interpreter("/usr/lib/R/bin/Rscript"));
+        assert!(is_interpreter("/usr/bin/irb3.3"));
+        assert!(is_interpreter("/usr/bin/erl"));
         assert!(!is_interpreter("/usr/bin/git"));
+        assert!(!is_interpreter("/usr/bin/julia-config"));
         assert!(is_public(&"203.0.113.7".parse().unwrap()));
         assert!(!is_public(&"10.1.2.3".parse().unwrap()));
         assert!(!is_public(&"100.64.0.1".parse().unwrap()));
