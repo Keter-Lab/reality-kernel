@@ -89,6 +89,11 @@ audit:
 metrics:
   enabled: true
   port: 9464
+  # Restrict ingress on the metrics port with a NetworkPolicy when
+  # metrics.enabled is true. Empty fromNamespace defaults to .Release.Namespace.
+  networkPolicy:
+    enabled: true
+    fromNamespace: ""
 
 # OTLP/HTTP collector on the node, e.g. http://$(HOST_IP):4318. Plain HTTP:
 # the collector handles TLS to its backend. Empty disables export.
