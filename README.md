@@ -17,7 +17,7 @@ signed record of every decision.
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/15819/badge)](https://www.bestpractices.dev/projects/15819)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square)](LICENSE)
 
-**[Install](docs/install.md) · [Policy](docs/policy.md) · [Architecture](docs/architecture.md) · [Threat model](docs/threat-model.md) · [Evidence](docs/evidence.md) · [Website](https://realitykernel.dev/)**
+**[Install](docs/install.md) · [Policy](docs/policy.md) · [Architecture](docs/architecture.md) · [Threat model](docs/threat-model.md) · [Evidence](docs/evidence.md) · [Website](https://realitykernel.dev/) · [Discord](https://discord.gg/9cSyCpaH2C)**
 
 </div>
 
@@ -241,7 +241,8 @@ signed off under the [DCO](https://developercertificate.org/)),
 [GOVERNANCE.md](GOVERNANCE.md). Open work is on the
 [project board](https://github.com/orgs/Keter-Lab/projects/1), and larger
 project ideas are in [docs/gsoc.md](docs/gsoc.md). Report vulnerabilities privately as described in
-[SECURITY.md](SECURITY.md).
+[SECURITY.md](SECURITY.md). Questions, or just want to talk to other
+contributors: [Discord](https://discord.gg/9cSyCpaH2C).
 
 Reality Kernel began as a hosted API service; that product, its SDK and its
 analysis engine are retired ([ADR-0016](docs/decisions/0016-retire-the-hosted-product.md)).
