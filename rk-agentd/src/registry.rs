@@ -142,6 +142,11 @@ impl AgentRegistry {
             .insert(container_id.to_string(), cgroup_id);
     }
 
+    /// Returns the cgroup id for a bound container without unregistering it.
+    pub fn container_cgroup(&self, container_id: &str) -> Option<u64> {
+        self.containers.read().unwrap().get(container_id).copied()
+    }
+
     /// Forgets a container and returns its cgroup id, if it was bound. Its
     /// session mapping is retired like an agent's.
     pub fn unregister_container(&self, container_id: &str) -> Option<u64> {
@@ -150,6 +155,31 @@ impl AgentRegistry {
             self.retire_session(id);
         }
         Some(id)
+    }
+
+    /// Unregisters a container only if it still points to the expected cgroup.
+    pub fn unregister_container_if_matches(
+        &self,
+        container_id: &str,
+        expected_cgroup_id: u64,
+    ) -> bool {
+        {
+            let mut containers = self.containers.write().unwrap();
+            if containers.get(container_id).copied() != Some(expected_cgroup_id) {
+                return false;
+            }
+            containers.remove(container_id);
+        }
+
+        if self
+            .cgroup_sessions
+            .read()
+            .unwrap()
+            .contains_key(&expected_cgroup_id)
+        {
+            self.retire_session(expected_cgroup_id);
+        }
+        true
     }
 
     /// Number of bound Kubernetes containers.
@@ -253,6 +283,21 @@ mod tests {
         assert_eq!(reg.session_for_cgroup(1), None);
         assert_eq!(reg.session_for_cgroup(2).as_deref(), Some("s"));
         assert_eq!(reg.retired.read().unwrap().len(), RETAINED_SESSIONS);
+    }
+
+    #[test]
+    fn conditional_container_unregister_preserves_changed_entry() {
+        let reg = AgentRegistry::new();
+        reg.register_container("c1", 10, Some("s".into()));
+
+        assert!(!reg.unregister_container_if_matches("c1", 11));
+        assert_eq!(reg.container_cgroup("c1"), Some(10));
+        assert_eq!(reg.container_count(), 1);
+
+        assert!(reg.unregister_container_if_matches("c1", 10));
+        assert_eq!(reg.container_cgroup("c1"), None);
+        assert_eq!(reg.container_count(), 0);
+        assert_eq!(reg.session_for_cgroup(10).as_deref(), Some("s"));
     }
 
     #[test]

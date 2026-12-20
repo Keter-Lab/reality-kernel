@@ -20,7 +20,7 @@ use crate::auth::{
     check_launchable_by, check_policy_admin, get_peer_cred, get_peer_pidfd, launch_refusal,
     PeerCred,
 };
-use crate::cgroup::{create_agent_cgroup, drain_and_remove_cgroup, kill_cgroup, open_cgroup_dir};
+use crate::cgroup::{create_agent_cgroup, kill_cgroup, open_cgroup_dir, unbind_and_remove_cgroup};
 use crate::launcher::{pidfd_open, signal_process, spawn_in_cgroup};
 use crate::protocol::{
     recv_request, send_response, ApplyReportData, CapabilityStatus, DryRunData, Request, Response,
@@ -734,11 +734,28 @@ async fn handle_connection(
                     ),
                 }
             } else {
-                if let Some(id) = registry.unregister_container(&container_id) {
-                    let _ = handler.lock().await.unbind_dynamic(id);
-                    info!(%container_id, cgroup_id = id, "container unbound");
+                match registry.container_cgroup(&container_id) {
+                    Some(id) => match handler.lock().await.unbind_dynamic(id) {
+                        Ok(()) => {
+                            if registry.unregister_container_if_matches(&container_id, id) {
+                                info!(%container_id, cgroup_id = id, "container unbound");
+                                Response::ContainerUnbound
+                            } else {
+                                Response::Error {
+                                    message: format!(
+                                        "container {container_id} changed while it was being unbound"
+                                    ),
+                                }
+                            }
+                        }
+                        Err(error) => Response::Error {
+                            message: format!(
+                                "failed to unbind container {container_id}: {error:#}"
+                            ),
+                        },
+                    },
+                    None => Response::ContainerUnbound,
                 }
-                Response::ContainerUnbound
             };
             send_response(client.as_raw_fd(), &resp)
         }
@@ -827,8 +844,13 @@ async fn handle_run(
         let cgroup_dir_fd = match open_cgroup_dir(&cgroup_path) {
             Ok(fd) => fd,
             Err(e) => {
-                let _ = handler_lock.unbind_dynamic(cgroup_id);
-                let _ = fs::remove_dir(&cgroup_path);
+                if let Err(cleanup_error) =
+                    unbind_and_remove_cgroup(&cgroup_path, Duration::from_secs(2), || {
+                        handler_lock.unbind_dynamic(cgroup_id)
+                    })
+                {
+                    error!(cgroup_id, error = %cleanup_error, "agent cgroup cleanup failed; retaining directory");
+                }
                 let resp = Response::Error {
                     message: format!("failed to open cgroup dir: {e:#}"),
                 };
@@ -891,8 +913,13 @@ async fn handle_run(
         Ok(res) => res,
         Err(e) => {
             let mut handler_lock = handler.lock().await;
-            let _ = handler_lock.unbind_dynamic(cgroup_id);
-            let _ = fs::remove_dir(&cgroup_path);
+            if let Err(cleanup_error) =
+                unbind_and_remove_cgroup(&cgroup_path, Duration::from_secs(2), || {
+                    handler_lock.unbind_dynamic(cgroup_id)
+                })
+            {
+                error!(cgroup_id, error = %cleanup_error, "agent cgroup cleanup failed; retaining directory");
+            }
             let resp = Response::Error {
                 message: format!("failed to spawn agent: {e:#}"),
             };
@@ -915,8 +942,13 @@ async fn handle_run(
             libc::waitpid(pid, std::ptr::null_mut(), 0);
         }
         let mut handler_lock = handler.lock().await;
-        let _ = handler_lock.unbind_dynamic(cgroup_id);
-        let _ = fs::remove_dir(&cgroup_path);
+        if let Err(cleanup_error) =
+            unbind_and_remove_cgroup(&cgroup_path, Duration::from_secs(2), || {
+                handler_lock.unbind_dynamic(cgroup_id)
+            })
+        {
+            error!(cgroup_id, error = %cleanup_error, "agent cgroup cleanup failed; retaining directory");
+        }
         error!(pid, %problem, %expected, "agent placement not confirmed; killed");
         let resp = Response::Error {
             message: format!("agent placement not confirmed ({problem}); killed it"),
@@ -1051,15 +1083,17 @@ async fn handle_run(
         // a. Kill any remaining processes in cgroup
         let _ = kill_cgroup(&cgroup_path_clone);
 
-        // b. Unbind dynamic cgroup from eBPF map
+        // b. Unbind policy before removing the cgroup directory.
         let rt = tokio::runtime::Handle::current();
-        rt.block_on(async {
+        let cleanup_result = rt.block_on(async {
             let mut lock = handler_clone.lock().await;
-            let _ = lock.unbind_dynamic(cgroup_id);
+            unbind_and_remove_cgroup(&cgroup_path_clone, Duration::from_secs(2), || {
+                lock.unbind_dynamic(cgroup_id)
+            })
         });
-
-        // c. Drain and remove cgroup directory
-        let _ = drain_and_remove_cgroup(&cgroup_path_clone, Duration::from_secs(2));
+        if let Err(cleanup_error) = cleanup_result {
+            error!(pid, cgroup_id, error = %cleanup_error, "agent cgroup cleanup failed; retaining directory");
+        }
 
         // d. Send exit notification to client
         let exit_resp = Response::RunExited { exit_code };
