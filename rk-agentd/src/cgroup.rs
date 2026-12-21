@@ -103,12 +103,11 @@ pub fn kill_cgroup(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Wait for all processes in the cgroup to exit, then remove the directory.
-pub fn drain_and_remove_cgroup(path: &Path, timeout: Duration) -> Result<()> {
+/// Wait for all processes in the cgroup to exit.
+pub fn wait_for_cgroup_empty(path: &Path, timeout: Duration) -> Result<()> {
     let start = Instant::now();
     let events_file = path.join("cgroup.events");
     let procs_file = path.join("cgroup.procs");
-    let mut drained = false;
 
     while start.elapsed() < timeout {
         let is_empty = if events_file.exists() {
@@ -128,11 +127,9 @@ pub fn drain_and_remove_cgroup(path: &Path, timeout: Duration) -> Result<()> {
         };
 
         if is_empty {
-            drained = true;
-            break;
+            return Ok(());
         }
 
-        // Send SIGKILL again if still populated after 50ms.
         if start.elapsed() > Duration::from_millis(50) {
             let _ = kill_cgroup(path);
         }
@@ -140,24 +137,59 @@ pub fn drain_and_remove_cgroup(path: &Path, timeout: Duration) -> Result<()> {
         sleep(Duration::from_millis(10));
     }
 
-    if !drained {
-        anyhow::bail!(
-            "timed out waiting for agent cgroup to become empty: {}",
-            path.display()
-        );
-    }
+    anyhow::bail!(
+        "timed out waiting for agent cgroup to become empty: {}",
+        path.display()
+    );
+}
 
+/// Wait for the cgroup to empty, then remove its directory.
+pub fn drain_and_remove_cgroup(path: &Path, timeout: Duration) -> Result<()> {
+    wait_for_cgroup_empty(path, timeout)?;
     if path.exists() {
         fs::remove_dir(path)
             .with_context(|| format!("failed to remove agent cgroup {}", path.display()))?;
     }
+    Ok(())
+}
 
+/// Drain the cgroup, unbind its policy, then remove its directory.
+/// If unbinding fails, retain the empty directory to prevent cgroup ID reuse.
+pub fn unbind_and_remove_cgroup(
+    path: &Path,
+    timeout: Duration,
+    unbind: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    wait_for_cgroup_empty(path, timeout).context("failed to drain agent cgroup")?;
+    unbind().context("failed to unbind agent cgroup")?;
+    if path.exists() {
+        fs::remove_dir(path)
+            .with_context(|| format!("failed to remove agent cgroup {}", path.display()))?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_unbind_keeps_cgroup_directory() {
+        let tmp = std::env::temp_dir().join(format!("rk-unbind-test-{}", std::process::id()));
+        let cgroup_dir = tmp.join("rk.slice/agent-mock");
+        fs::create_dir_all(&cgroup_dir).unwrap();
+
+        let result = unbind_and_remove_cgroup(&cgroup_dir, Duration::from_millis(100), || {
+            anyhow::bail!("simulated BPF deletion failure")
+        });
+
+        assert!(result.is_err());
+        assert!(
+            cgroup_dir.exists(),
+            "directory must remain after unbind failure"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn cgroup_rel_formatting() {

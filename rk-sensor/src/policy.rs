@@ -1374,17 +1374,21 @@ impl PolicyEngine {
 
     /// Removes an agent binding (after the agent exited).
     pub fn unbind_dynamic(&mut self, ebpf: &mut Ebpf, id: u64) -> Result<()> {
-        let Some((_, profile)) = self.dynamic.remove(&id) else {
+        let Some((_, profile)) = self.dynamic.get(&id).cloned() else {
             anyhow::bail!("cgroup {id} is not a runtime agent binding");
         };
-        self.retire(id, profile);
-        self.bindings.remove(&id);
-        self.quarantined.remove(&id);
         let map = ebpf
             .map_mut(MAP_BINDINGS)
             .context("rk_cgroup_profile missing")?;
         let mut bindings = BpfHashMap::<_, u64, Binding>::try_from(map)?;
-        let _ = bindings.remove(&id);
+        bindings
+            .remove(&id)
+            .with_context(|| format!("remove BPF binding for cgroup {id}"))?;
+
+        self.dynamic.remove(&id);
+        self.retire(id, profile);
+        self.bindings.remove(&id);
+        self.quarantined.remove(&id);
         self.persist();
         self.publish_governed_levels(ebpf);
         Ok(())
@@ -1543,17 +1547,14 @@ impl PolicyEngine {
             .map_mut(MAP_BINDINGS)
             .context("rk_cgroup_profile missing")?;
         let mut bindings = BpfHashMap::<_, u64, Binding>::try_from(map)?;
-        // Removals first, so the map never holds more than the bindings
-        // wanted (the capacity check counts exactly those).
-        for id in self.bindings.keys() {
-            if !wanted.contains_key(id) {
-                let _ = bindings.remove(id);
-            }
-        }
+
+        let (failed_removals, removal_error) =
+            remove_stale_bindings(&self.bindings, &wanted, |id| bindings.remove(id));
+
         // Keep going past a failed write, and record what the kernel really
         // holds: a failed binding keeps its previous entry, if any.
-        let mut first_err = None;
-        let mut applied = BTreeMap::new();
+        let mut first_err = removal_error;
+        let mut applied = failed_removals;
         for (id, entry) in wanted {
             let current = self.bindings.get(&id);
             if current.map(|(_, p)| *p) == Some(entry.1) {
@@ -1585,6 +1586,31 @@ impl PolicyEngine {
         }
         Ok(())
     }
+}
+
+fn remove_stale_bindings<E>(
+    current: &BTreeMap<u64, (String, u32)>,
+    wanted: &BTreeMap<u64, (String, u32)>,
+    mut remove: impl FnMut(&u64) -> std::result::Result<(), E>,
+) -> (BTreeMap<u64, (String, u32)>, Option<anyhow::Error>)
+where
+    E: Into<anyhow::Error>,
+{
+    let mut failed = BTreeMap::new();
+    let mut first_error = None;
+
+    for (id, entry) in current {
+        if !wanted.contains_key(id) {
+            if let Err(error) = remove(id) {
+                failed.insert(*id, entry.clone());
+                if first_error.is_none() {
+                    first_error = Some(error.into().context(format!("unbind cgroup {id}")));
+                }
+            }
+        }
+    }
+
+    (failed, first_error)
 }
 
 impl PolicyEngine {
@@ -1796,6 +1822,30 @@ fn trie_value(entry: &Entry) -> rk_net_rule {
 mod tests {
     use super::*;
     use rk_policy::net::CompiledRange;
+
+    #[test]
+    fn failed_stale_binding_removal_keeps_binding_tracked() {
+        let current = BTreeMap::from([
+            (7, ("rk.slice/agent-7".to_string(), 3)),
+            (8, ("rk.slice/agent-8".to_string(), 4)),
+        ]);
+        let wanted = BTreeMap::new();
+
+        let (failed, error) = remove_stale_bindings(&current, &wanted, |id| {
+            if *id == 7 {
+                Err(std::io::Error::other("simulated BPF deletion failure"))
+            } else {
+                Ok(())
+            }
+        });
+
+        assert!(error.is_some(), "deletion failure must be reported");
+        assert_eq!(
+            failed,
+            BTreeMap::from([(7, ("rk.slice/agent-7".to_string(), 3))]),
+            "failed deletion must remain tracked for retry"
+        );
+    }
 
     fn state_path(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rk-state-{}-{name}", std::process::id()));
