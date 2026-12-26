@@ -103,20 +103,25 @@ def test_go_vulnerabilities_are_checked():
 
 def test_kernel_vm_matrix_runs_both_architectures():
     # An ARM build alone is not an ARM VM check. Keep both architecture
-    # rows, native runners, matching tools/artifacts, and the five kernels.
+    # rows, native runners, matching tools/artifacts, and the five x86 kernels.
     text = (ROOT / ".github" / "workflows" / "kernel.yml").read_text(encoding="utf-8")
     vm = job(text, "vm-matrix")
     assert "arch: [x86_64, arm64]" in vm
     kernels = re.search(r'^        kernel: \[(.*)\]$', vm, re.MULTILINE)
     assert kernels
     assert re.findall(r'"([0-9.]+)"', kernels.group(1)) == ["5.15", "6.1", "6.6", "6.12", "6.18"]
+    exclusion_block, include_rows = vm.split("        exclude:\n", 1)[1].split("        include:\n", 1)
+    assert exclusion_block.splitlines() == [
+        "          - arch: arm64", '            kernel: "5.15"',
+        "          - arch: arm64", '            kernel: "6.1"',
+    ]
     for arch, runner, platform, vm_arch, bpf_arch, target in [
         ("x86_64", "ubuntu-24.04", "amd64", "x86_64", "x86", "bzImage"),
         ("arm64", "ubuntu-24.04-arm", "arm64", "aarch64", "arm64", "Image"),
     ]:
         row = re.search(
             rf"^          - arch: {arch}\n(.*?)(?=^          - |^    steps:)",
-            vm,
+            include_rows,
             re.MULTILINE | re.DOTALL,
         )
         assert row
@@ -154,13 +159,35 @@ def test_kernel_vm_matrix_requires_arm_evidence_without_weakening_x86_gate():
     assert 'name_suffix: ""' in vm  # Keep the existing required x86 job names.
     kernels = re.search(r"--kernels (\S+)", trace)
     assert kernels
-    assert set(kernels.group(1).split(",")) == {
-        prefix + version
-        for prefix in ("", "arm64-")
-        for version in ("5.15", "6.1", "6.6", "6.12", "6.18")
-    }
+    assert kernels.group(1).split(",") == [
+        "5.15", "6.1", "6.6", "6.12", "6.18",
+        "arm64-6.6", "arm64-6.12", "arm64-6.18",
+    ]
+    arm_kernels = re.search(r"for kernel in ([0-9. ]+); do", report)
+    assert arm_kernels and arm_kernels.group(1).split() == ["6.6", "6.12", "6.18"]
+    assert 'test -s "bench-arm64/bench-arm64-$kernel.json" || {' in report
+    assert 'echo "::error::Missing ARM benchmark for Linux $kernel"; exit 1;' in report
     assert "pattern: bench-[0-9]*" in report
     assert "pattern: bench-arm64-*" in report
     assert "tests/bench/gate.py tests/bench/budget.json bench/*.json" in report
     assert '"zero_loss_at_sustained_rate":true' in report
     assert "tests/bench/gate.py arm64-budget.json bench-arm64/*.json" in report
+
+
+def test_kernel_arm_tcg_benchmark_watchdog_is_scoped_and_bounded():
+    text = (ROOT / ".github" / "workflows" / "kernel.yml").read_text(encoding="utf-8")
+    vm = job(text, "vm-matrix")
+    # The override is set only for ARM64 when hardware acceleration is absent,
+    # and is forwarded to the guest rather than the host vmtest environment.
+    assert 'bench_env=""' in vm
+    assert 'if [[ "${{ matrix.arch }}" == arm64 && ! -e /dev/kvm ]]; then\n' in vm
+    assert '            bench_env="RK_BENCH_CHILD_TIMEOUT_SECS=300 "\n          fi' in vm
+    assert '&& ${bench_env}bash $PWD/tests/vm/selftest.sh' in vm
+    # Only the benchmark child watchdog may consume the extra time.
+    main = (ROOT / "tests/integration/src/main.rs").read_text(encoding="utf-8")
+    bench = (ROOT / "tests/integration/src/bench.rs").read_text(encoding="utf-8")
+    assert "const CHILD_DEADLINE: Duration = Duration::from_secs(60);" in main
+    assert "const MAX_BENCH_CHILD_DEADLINE_SECS: u64 = 300;" in bench
+    assert "return Ok(CHILD_DEADLINE);" in bench
+    assert "wait_with_deadline(out, workload, deadline)" in bench
+    assert "RK_BENCH_CHILD_TIMEOUT_SECS" not in main
