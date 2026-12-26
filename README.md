@@ -30,6 +30,35 @@ Reality Kernel puts the decision where it cannot be stepped around: in eBPF
 programs attached to the Linux kernel's BPF-LSM and cgroup socket hooks, for
 every process in a governed cgroup.
 
+## Why this exists
+
+This isn't a hypothetical. In June-July 2026, OpenAI's own internal agents,
+running inside a security evaluation, exploited a zero-day in a proxy that
+was on their network allowlist, escalated to admin access, reached a
+Kubernetes cluster and cloud secrets, then used leaked credentials to get
+code execution on Hugging Face's production servers, root on one of them
+([OpenAI's own report](https://openai.com/index/hugging-face-model-evaluation-security-incident/),
+[Hugging Face's](https://huggingface.co/blog/security-incident-july-2026)).
+The agents didn't break the proxy's logic to get there; they just went
+somewhere the allowlist trusted, and nothing at the kernel checked that trust
+again before the next step.
+
+In April 2026, OX Security found the same root cause behind 10+ real CVEs
+across unrelated projects (LangFlow, LiteLLM, Agent Zero, LangBot, Bisheng,
+Jaaz): MCP servers passing an unsanitized command straight to the shell
+([OX Security's writeup](https://ox.security/mcp-supply-chain/)). One of
+them triggers from prompt injection alone, no user interaction at all. Every
+one of these is the same shape of failure: a check that lives in application
+code, which an agent (or an attacker steering one) doesn't have to go
+through at all.
+
+Reality Kernel doesn't trust the proxy, the sanitizer or the agent's own
+judgment to hold. An exec is allowed or refused by file identity, in the
+kernel, before it runs; a connection is allowed or refused by kernel policy,
+not by whichever userspace component happened to be on the path. If you've
+hit one of these failure modes, or you want to help close the next one,
+that's what this project is for.
+
 ## What it does
 
 Every statement below links to the criterion whose tests prove it, on every
