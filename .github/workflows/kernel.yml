@@ -175,6 +175,12 @@ jobs:
         # The pinned LVH digests are OCI indexes containing amd64 and arm64.
         arch: [x86_64, arm64]
         kernel: ["5.15", "6.1", "6.6", "6.12", "6.18"]
+        # ARM64 on these old kernels lacks the required BPF trampoline support.
+        exclude:
+          - arch: arm64
+            kernel: "5.15"
+          - arch: arm64
+            kernel: "6.1"
         include:
           - arch: x86_64
             runner: ubuntu-24.04
@@ -333,9 +339,15 @@ jobs:
       - name: Run selftest and verifier controls in the VM
         run: |
           set -o pipefail
+          # Only the ARM software-emulated CI guest needs extra benchmark
+          # child watchdog time; sample counts and acceptance budgets stay fixed.
+          bench_env=""
+          if [[ "${{ matrix.arch }}" == arm64 && ! -e /dev/kvm ]]; then
+            bench_env="RK_BENCH_CHILD_TIMEOUT_SECS=300 "
+          fi
           # Bounded VM session; the ARM TCG path may take longer than KVM.
           timeout --kill-after=30 ${{ matrix.vm_timeout }} tools/vmtest -a ${{ matrix.vm_arch }} -k "$KERNEL_IMAGE" --kargs "lsm=${VM_LSM}" \
-            "test \"\$(uname -m)\" = ${{ matrix.vm_arch }} && bash $PWD/tests/vm/selftest.sh $PWD/bin/rk-sensor $PWD/rk-bpf/build/${{ matrix.build_arch }} $PWD/tools/bpftool $PWD/bin/rk-integration $PWD/bin/rk" \
+            "test \"\$(uname -m)\" = ${{ matrix.vm_arch }} && ${bench_env}bash $PWD/tests/vm/selftest.sh $PWD/bin/rk-sensor $PWD/rk-bpf/build/${{ matrix.build_arch }} $PWD/tools/bpftool $PWD/bin/rk-integration $PWD/bin/rk" \
             2>&1 | tee vm.log
           rc=${PIPESTATUS[0]}
           sed -n '/===RK_SELFTEST_BEGIN===/,/===RK_SELFTEST_END===/p' vm.log \
@@ -439,7 +451,7 @@ jobs:
         if: always()
         run: |
           set -o pipefail
-          for kernel in 5.15 6.1 6.6 6.12 6.18; do
+          for kernel in 6.6 6.12 6.18; do
             test -s "bench-arm64/bench-arm64-$kernel.json" || {
               echo "::error::Missing ARM benchmark for Linux $kernel"; exit 1;
             }
@@ -681,7 +693,7 @@ jobs:
       - name: Check the reports
         run: |
           set -o pipefail
-          python3 tests/traceability.py reports --kernels 5.15,6.1,6.6,6.12,6.18,arm64-5.15,arm64-6.1,arm64-6.6,arm64-6.12,arm64-6.18 \
+          python3 tests/traceability.py reports --kernels 5.15,6.1,6.6,6.12,6.18,arm64-6.6,arm64-6.12,arm64-6.18 \
             --distros ubuntu-24.04,rockylinux-9 reports/ \
             | tee -a "$GITHUB_STEP_SUMMARY"
 
