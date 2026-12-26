@@ -212,7 +212,8 @@ see [docs/install.md#wsl2](docs/install.md#wsl2).
 
 Exec, file and self-protection rules need BPF LSM (`lsm=...,bpf`); without it
 only network rules are enforced, and `rk doctor` says so. The kernel suites run
-on x86_64; arm64 is built and unit-tested. Details:
+on x86_64. The CI matrix also defines arm64 VM runs; arm64 enforcement
+support remains pending until those jobs pass. Details:
 [docs/kernel-matrix.md](docs/kernel-matrix.md).
 
 ## Documentation

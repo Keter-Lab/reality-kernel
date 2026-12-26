@@ -99,3 +99,68 @@ def test_go_vulnerabilities_are_checked():
     assert re.search(r"^toolchain go1\.\d+\.\d+$", gomod, re.MULTILINE), "pin the Go toolchain"
     assert "tool golang.org/x/vuln/cmd/govulncheck" in gomod
     assert "run: go tool govulncheck ./..." in job((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"), "go")
+
+
+def test_kernel_vm_matrix_runs_both_architectures():
+    # An ARM build alone is not an ARM VM check. Keep both architecture
+    # rows, native runners, matching tools/artifacts, and the five kernels.
+    text = (ROOT / ".github" / "workflows" / "kernel.yml").read_text(encoding="utf-8")
+    vm = job(text, "vm-matrix")
+    assert "arch: [x86_64, arm64]" in vm
+    kernels = re.search(r'^        kernel: \[(.*)\]$', vm, re.MULTILINE)
+    assert kernels
+    assert re.findall(r'"([0-9.]+)"', kernels.group(1)) == ["5.15", "6.1", "6.6", "6.12", "6.18"]
+    for arch, runner, platform, vm_arch, bpf_arch, target in [
+        ("x86_64", "ubuntu-24.04", "amd64", "x86_64", "x86", "bzImage"),
+        ("arm64", "ubuntu-24.04-arm", "arm64", "aarch64", "arm64", "Image"),
+    ]:
+        row = re.search(
+            rf"^          - arch: {arch}\n(.*?)(?=^          - |^    steps:)",
+            vm,
+            re.MULTILINE | re.DOTALL,
+        )
+        assert row
+        for field, value in [
+            ("runner", runner), ("platform", f"linux/{platform}"),
+            ("vm_arch", vm_arch), ("build_arch", bpf_arch),
+            ("image_target", target), ("bpftool_arch", platform),
+        ]:
+            assert f"            {field}: {value}\n" in row.group(1)
+        for field in ("vmtest_sha256", "bpftool_sha256"):
+            assert re.search(rf"^            {field}: [0-9a-f]{{64}}$", row.group(1), re.MULTILINE)
+    assert "name: rk-sensor-${{ matrix.arch }}" in vm
+    assert "docker pull --platform ${{ matrix.platform }}" in vm
+    assert "tools/vmtest -a ${{ matrix.vm_arch }}" in vm
+    assert "$PWD/rk-bpf/build/${{ matrix.build_arch }}" in vm
+    assert "kernel-build/${{ matrix.image_target }}" in vm
+    assert "virtio-console-tun-v1${{ matrix.cache_suffix }}" in vm
+    assert 'cache_suffix: "-arm64"' in vm
+
+
+def test_kernel_vm_matrix_requires_arm_evidence_without_weakening_x86_gate():
+    text = (ROOT / ".github" / "workflows" / "kernel.yml").read_text(encoding="utf-8")
+    vm = job(text, "vm-matrix")
+    report = job(text, "bench-report")
+    trace = job(text, "traceability")
+    for suite in (
+        "selftest", "integration", "agent", "resilience", "conformance",
+        "observability", "upgrade", "bench",
+    ):
+        filename = suite + "-${{ matrix.report_prefix }}${{ matrix.kernel }}.json"
+        # One extraction and one upload; don't allow ARM to overwrite x86 output.
+        assert vm.count(filename) >= 2
+    assert 'report_prefix: ""' in vm
+    assert 'report_prefix: "arm64-"' in vm
+    assert 'name_suffix: ""' in vm  # Keep the existing required x86 job names.
+    kernels = re.search(r"--kernels (\S+)", trace)
+    assert kernels
+    assert set(kernels.group(1).split(",")) == {
+        prefix + version
+        for prefix in ("", "arm64-")
+        for version in ("5.15", "6.1", "6.6", "6.12", "6.18")
+    }
+    assert "pattern: bench-[0-9]*" in report
+    assert "pattern: bench-arm64-*" in report
+    assert "tests/bench/gate.py tests/bench/budget.json bench/*.json" in report
+    assert '"zero_loss_at_sustained_rate":true' in report
+    assert "tests/bench/gate.py arm64-budget.json bench-arm64/*.json" in report
