@@ -56,7 +56,35 @@ profile = "bench"
 const SUSTAINED_RATE: u64 = 20_000;
 const SUSTAINED_SECS: u64 = 10;
 
+/// This is a process watchdog, not a performance acceptance threshold. The
+/// slow ARM64 TCG CI runner can opt into bounded headroom while preserving
+/// the original default on native systems and for non-benchmark children.
+const MAX_BENCH_CHILD_DEADLINE_SECS: u64 = 300;
+const BENCH_CHILD_DEADLINE_ENV: &str = "RK_BENCH_CHILD_TIMEOUT_SECS";
+
+fn parse_child_deadline(value: Option<&str>) -> Result<Duration> {
+    let Some(value) = value else {
+        return Ok(CHILD_DEADLINE);
+    };
+    let secs = value
+        .parse::<u64>()
+        .with_context(|| format!("invalid {BENCH_CHILD_DEADLINE_ENV}"))?;
+    if !(CHILD_DEADLINE.as_secs()..=MAX_BENCH_CHILD_DEADLINE_SECS).contains(&secs) {
+        bail!("{BENCH_CHILD_DEADLINE_ENV} must be between 60 and 300 seconds");
+    }
+    Ok(Duration::from_secs(secs))
+}
+
+fn bench_child_deadline() -> Result<Duration> {
+    match std::env::var(BENCH_CHILD_DEADLINE_ENV) {
+        Ok(value) => parse_child_deadline(Some(&value)),
+        Err(std::env::VarError::NotPresent) => parse_child_deadline(None),
+        Err(e) => Err(e).context(BENCH_CHILD_DEADLINE_ENV),
+    }
+}
+
 fn child(cgroup: &str, workload: &str, args: &[&str]) -> Result<String> {
+    let deadline = bench_child_deadline()?;
     let exe = std::env::current_exe()?;
     let out = Command::new(exe)
         .arg(workloads::CHILD_FLAG)
@@ -67,7 +95,8 @@ fn child(cgroup: &str, workload: &str, args: &[&str]) -> Result<String> {
         .stderr(Stdio::piped())
         .spawn()
         .context("spawn bench child")?;
-    let out = wait_with_deadline(out, workload, CHILD_DEADLINE)?;
+    let out = wait_with_deadline(out, workload, deadline)
+        .with_context(|| format!("benchmark {workload} {args:?}"))?;
     if !out.status.success() {
         bail!(
             "{workload} {args:?} failed ({:?}): {}",
@@ -257,4 +286,22 @@ pub fn run(bpftool: Option<&Path>) -> Result<Value> {
         "sustained": { "target_rate": SUSTAINED_RATE, "seconds": SUSTAINED_SECS, "result": sustained },
         "flood": flood,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bench_child_deadline_preserves_default_and_bounds_override() {
+        assert_eq!(parse_child_deadline(None).unwrap(), CHILD_DEADLINE);
+        assert_eq!(parse_child_deadline(Some("60")).unwrap(), CHILD_DEADLINE);
+        assert_eq!(
+            parse_child_deadline(Some("300")).unwrap(),
+            Duration::from_secs(300)
+        );
+        for invalid in ["", "0", "59", "301", "-1", "NaN", "inf", "not-a-number"] {
+            assert!(parse_child_deadline(Some(invalid)).is_err(), "{invalid}");
+        }
+    }
 }
