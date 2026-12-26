@@ -1,8 +1,8 @@
 # Kernel support matrix
 
-The `.github/workflows/kernel.yml` job `vm-matrix` defines rows for every
-listed architecture and kernel on relevant pushes and pull requests. A row
-may only be marked supported if that job passes for it. The selftest
+The `.github/workflows/kernel.yml` job `vm-matrix` defines rows for the five
+x86_64 kernels and the three arm64 validation targets on relevant pushes and
+pull requests. A row may only be marked supported if that job passes for it. The selftest
 artifact is `selftest-<kernel>` on x86_64 and `selftest-arm64-<kernel>` on
 arm64.
 
@@ -13,14 +13,14 @@ arm64.
 | 6.6 LTS | x86_64 | CI | CI | |
 | 6.12 LTS | x86_64 | CI | CI | |
 | 6.18 | x86_64 | CI | CI | Latest stable in the LVH image set |
-| 5.15 LTS | arm64 | Pending CI | Pending CI | Emulated if KVM unavailable |
-| 6.1 LTS | arm64 | Pending CI | Pending CI | |
+| 5.15 LTS | arm64 | Not in CI | Unsupported | Required arm64 BPF trampoline support is absent |
+| 6.1 LTS | arm64 | Not in CI | Unsupported | Required arm64 BPF trampoline support is absent |
 | 6.6 LTS | arm64 | Pending CI | Pending CI | |
 | 6.12 LTS | arm64 | Pending CI | Pending CI | |
 | 6.18 | arm64 | Pending CI | Pending CI | |
 
 On any host, `rk doctor` checks the features the sensor needs and explains
-what is missing (docs/install.md). It runs on every kernel below, in the VM
+what is missing (docs/install.md). It runs on every kernel in the CI matrix, in the VM
 job's upgrade suite, and must report no failure.
 
 ## How the VM job works
@@ -56,7 +56,7 @@ job's upgrade suite, and must report no failure.
 - **A selftest report is uploaded per kernel**: the `selftest-<kernel>` artifacts
   of x86_64 `Kernel` workflow runs. The arm64 matrix uploads reports with
   the separate `selftest-arm64-<kernel>` prefix; traceability requires
-  reports for both architectures.
+  reports for all five x86_64 and all three arm64 validation targets.
 - **No runtime override for the BPF object path**: `rk-sensor` refuses to compile
   in release without `embedded-bpf`, and `main::tests::no_object_path_flag`
   checks that no CLI flag accepts an object path.
@@ -95,13 +95,19 @@ on every supported kernel.
 
 - **arm64 enforcement validation.** vmtest v0.18.0 publishes an aarch64
   binary and selects QEMU TCG if `/dev/kvm` is absent. CI uses native
-  `ubuntu-24.04-arm` userspace with the five pinned LVH arm64 kernel
-  configurations, and allows extra time for emulation. The arm64 rows are
-  pending real CI results, not a support claim.
+  `ubuntu-24.04-arm` userspace for Linux 6.6, 6.12 and 6.18. arm64 BPF
+  trampoline support first landed in Linux 6.2; the pinned 5.15 and 6.1
+  kernels lack the required attachment capability and are unsupported on
+  arm64. The project validates the three listed later kernels, not every
+  kernel from 6.2 onward. These targets remain pending complete CI results,
+  not a blanket support claim.
 - **arm64 benchmark baseline.** TCG latency is not comparable to the
   existing x86 KVM budget. Keep that budget unchanged; on arm64 record
   latency, keep the sustained event-loss gate, and establish separate
-  timing thresholds only from measured results.
+  timing thresholds only from measured results. The CI-only ARM64 TCG
+  benchmark child watchdog allows up to 300 seconds instead of the normal
+  60 seconds; it does not change benchmark measurements, workloads, or
+  acceptance gates.
 
 [vmtest]: https://github.com/danobi/vmtest
 [LVH]: https://github.com/cilium/little-vm-helper
