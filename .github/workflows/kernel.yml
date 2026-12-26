@@ -49,9 +49,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   VMTEST_VERSION: v0.18.0
-  VMTEST_SHA256: 63270a3f763f97f268e0ee8d3591f79b6ff17ece7b6dff8f9440207bb04b64f3
   BPFTOOL_VERSION: v7.7.0
-  BPFTOOL_SHA256: 09150596f09356b0ff632dd7f9856e0ea86bf96b269e9bc94278d9a9432a268c
   # Boot-time LSM list for the VMs; unknown names are ignored by older kernels.
   VM_LSM: lockdown,capability,landlock,yama,bpf
   # Phase 5b kind cluster (docs/design/phase-5b.md §8).
@@ -157,13 +155,12 @@ jobs:
           if-no-files-found: error
 
   vm-matrix:
-    name: Verifier + selftest (Linux ${{ matrix.kernel }})
+    name: Verifier + selftest (Linux ${{ matrix.kernel }}${{ matrix.name_suffix }})
     needs: sensor
-    runs-on: ubuntu-24.04
-    # Covers a cold kernel build (~20 min for 5.15, longer for 6.18) on a cache
-    # miss. A hang inside the VM is cut off much earlier by the `timeout`
-    # around vmtest.
-    timeout-minutes: 75
+    runs-on: ${{ matrix.runner }}
+    # ARM runners may have no KVM; vmtest then uses QEMU TCG, so allow
+    # extra time for both a cold kernel build and the VM session.
+    timeout-minutes: ${{ matrix.job_timeout }}
     strategy:
       fail-fast: false
       matrix:
@@ -175,7 +172,46 @@ jobs:
         # CONFIG_VIRTIO_CONSOLE, which vmtest needs and the 5.15 image lacks.
         # `source` must match the image's kernel version; tarball hashes are
         # kernel.org's sha256sums.asc.
+        # The pinned LVH digests are OCI indexes containing amd64 and arm64.
+        arch: [x86_64, arm64]
+        kernel: ["5.15", "6.1", "6.6", "6.12", "6.18"]
+        # ARM64 on these old kernels lacks the required BPF trampoline support.
+        exclude:
+          - arch: arm64
+            kernel: "5.15"
+          - arch: arm64
+            kernel: "6.1"
         include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+            vm_arch: x86_64
+            build_arch: x86
+            qemu: qemu-system-x86
+            image_target: bzImage
+            report_prefix: ""
+            name_suffix: ""
+            cache_suffix: ""
+            job_timeout: 75
+            vm_timeout: 900
+            vmtest_sha256: 63270a3f763f97f268e0ee8d3591f79b6ff17ece7b6dff8f9440207bb04b64f3
+            bpftool_arch: amd64
+            bpftool_sha256: 09150596f09356b0ff632dd7f9856e0ea86bf96b269e9bc94278d9a9432a268c
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            vm_arch: aarch64
+            build_arch: arm64
+            qemu: qemu-system-arm
+            image_target: Image
+            report_prefix: "arm64-"
+            name_suffix: ", arm64"
+            cache_suffix: "-arm64"
+            job_timeout: 150
+            vm_timeout: 3600
+            vmtest_sha256: 4d800833184c406fd4020368cc9a04f711db3cf299e220637da15d63971858db
+            bpftool_arch: arm64
+            bpftool_sha256: d68443d945c146080151eb215bebaa400294ab7ada22af4f5d0a940f5992b9d9
           - kernel: "5.15"
             digest: sha256:d7ecc651bcdec5bda7477d32d2ba583dde1ed75db31f56dd78997b3c743a27b3
             source: "5.15.222"
@@ -211,11 +247,17 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: rk-sensor-x86_64
+          name: rk-sensor-${{ matrix.arch }}
           path: bin/
 
       - name: Enable KVM
         run: |
+          # vmtest v0.18.0 supports TCG when /dev/kvm is absent. Keep the
+          # existing strict x86 KVM requirement; ARM may use software emulation.
+          if [[ "${{ matrix.arch }}" == arm64 && ! -e /dev/kvm ]]; then
+            echo "No KVM on this ARM runner; using QEMU TCG."
+            exit 0
+          fi
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
@@ -223,16 +265,16 @@ jobs:
 
       - name: Install QEMU
         # vmtest kernel mode runs the host's qemu-ga inside the guest.
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 qemu-utils qemu-guest-agent
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.qemu }} qemu-utils qemu-guest-agent
 
       - name: Fetch pinned vmtest and bpftool
         run: |
           set -euo pipefail
           mkdir -p tools
-          curl -fsSL -o tools/vmtest "https://github.com/danobi/vmtest/releases/download/${VMTEST_VERSION}/vmtest-x86_64"
-          echo "${VMTEST_SHA256}  tools/vmtest" | sha256sum -c -
-          curl -fsSL -o bpftool.tar.gz "https://github.com/libbpf/bpftool/releases/download/${BPFTOOL_VERSION}/bpftool-${BPFTOOL_VERSION}-amd64.tar.gz"
-          echo "${BPFTOOL_SHA256}  bpftool.tar.gz" | sha256sum -c -
+          curl -fsSL -o tools/vmtest "https://github.com/danobi/vmtest/releases/download/${VMTEST_VERSION}/vmtest-${{ matrix.vm_arch }}"
+          echo "${{ matrix.vmtest_sha256 }}  tools/vmtest" | sha256sum -c -
+          curl -fsSL -o bpftool.tar.gz "https://github.com/libbpf/bpftool/releases/download/${BPFTOOL_VERSION}/bpftool-${BPFTOOL_VERSION}-${{ matrix.bpftool_arch }}.tar.gz"
+          echo "${{ matrix.bpftool_sha256 }}  bpftool.tar.gz" | sha256sum -c -
           tar -xzf bpftool.tar.gz -C tools
           chmod +x tools/vmtest tools/bpftool bin/rk-sensor bin/rk-sensor-next bin/rk-integration bin/rk
 
@@ -243,16 +285,20 @@ jobs:
           # quay.io has had short outages (HTTP 503); the image is pinned by
           # digest, so retrying is safe.
           for wait in 15 30 60 120 0; do
-            docker pull --platform linux/amd64 "$image" && break
+            docker pull --platform ${{ matrix.platform }} "$image" && break
             [ "$wait" -gt 0 ] || { echo "::error::could not pull $image"; exit 1; }
             echo "pull failed; retrying in ${wait}s"
             sleep "$wait"
           done
-          id=$(docker create --platform linux/amd64 "$image" /bin/true)
+          id=$(docker create --platform ${{ matrix.platform }} "$image" /bin/true)
           docker cp "$id:/data/kernels/${{ matrix.kernel }}/boot" kernel
           docker rm "$id"
           ls -l kernel
-          echo "KERNEL_IMAGE=$(ls "$PWD"/kernel/vmlinuz-*)" >> "$GITHUB_ENV"
+          # Source-built rows do not need the prebuilt image's filename,
+          # which differs between architectures.
+          if [[ -z "${{ matrix.source }}" ]]; then
+            echo "KERNEL_IMAGE=$(ls "$PWD"/kernel/vmlinuz-*)" >> "$GITHUB_ENV"
+          fi
           grep -E '^CONFIG_(BPF_LSM|DEBUG_INFO_BTF|CGROUP_BPF|BPF_SYSCALL|SECURITY_PATH|LSM)=' kernel/config-* || true
 
       - name: Restore source-built kernel
@@ -260,8 +306,8 @@ jobs:
         id: kernel-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: kernel-build/bzImage
-          key: kernel-${{ matrix.source }}-${{ matrix.digest }}-virtio-console-tun-v1
+          path: kernel-build/${{ matrix.image_target }}
+          key: kernel-${{ matrix.source }}-${{ matrix.digest }}-virtio-console-tun-v1${{ matrix.cache_suffix }}
 
       - name: Build kernel ${{ matrix.source }} (LVH config + CONFIG_VIRTIO_CONSOLE, CONFIG_TUN)
         if: matrix.source && steps.kernel-cache.outputs.cache-hit != 'true'
@@ -275,48 +321,54 @@ jobs:
           cp ../kernel/config-* .config
           # The image's config must describe this source, or olddefconfig
           # would silently build a different kernel.
-          grep -qF "Linux/x86 ${{ matrix.source }} Kernel Configuration" .config
+          grep -qF "Linux/${{ matrix.build_arch }} ${{ matrix.source }} Kernel Configuration" .config
           scripts/config --enable VIRTIO_CONSOLE --enable TUN
-          make olddefconfig
+          make ARCH=${{ matrix.build_arch }} olddefconfig
           # Fail if olddefconfig dropped anything the tests rely on.
           for opt in VIRTIO_CONSOLE TUN BPF_LSM DEBUG_INFO_BTF CGROUP_BPF SECURITY_NETWORK; do
             grep -q "^CONFIG_${opt}=y" .config || { echo "::error::CONFIG_${opt} is not =y after olddefconfig"; exit 1; }
           done
-          ../.github/scripts/run-logged.sh "kernel build" make -j"$(nproc)" bzImage
+          ../.github/scripts/run-logged.sh "kernel build" make ARCH=${{ matrix.build_arch }} -j"$(nproc)" ${{ matrix.image_target }}
           mkdir -p ../kernel-build
-          cp arch/x86/boot/bzImage ../kernel-build/bzImage
+          cp arch/${{ matrix.build_arch }}/boot/${{ matrix.image_target }} ../kernel-build/${{ matrix.image_target }}
 
       - name: Use source-built kernel
         if: matrix.source
-        run: echo "KERNEL_IMAGE=$PWD/kernel-build/bzImage" >> "$GITHUB_ENV"
+        run: echo "KERNEL_IMAGE=$PWD/kernel-build/${{ matrix.image_target }}" >> "$GITHUB_ENV"
 
       - name: Run selftest and verifier controls in the VM
         run: |
           set -o pipefail
-          # The whole VM session normally takes ~2 minutes; fail fast on a hang.
-          timeout --kill-after=30 900 tools/vmtest -k "$KERNEL_IMAGE" --kargs "lsm=${VM_LSM}" \
-            "bash $PWD/tests/vm/selftest.sh $PWD/bin/rk-sensor $PWD/rk-bpf/build/x86 $PWD/tools/bpftool $PWD/bin/rk-integration $PWD/bin/rk" \
+          # Only the ARM software-emulated CI guest needs extra benchmark
+          # child watchdog time; sample counts and acceptance budgets stay fixed.
+          bench_env=""
+          if [[ "${{ matrix.arch }}" == arm64 && ! -e /dev/kvm ]]; then
+            bench_env="RK_BENCH_CHILD_TIMEOUT_SECS=300 "
+          fi
+          # Bounded VM session; the ARM TCG path may take longer than KVM.
+          timeout --kill-after=30 ${{ matrix.vm_timeout }} tools/vmtest -a ${{ matrix.vm_arch }} -k "$KERNEL_IMAGE" --kargs "lsm=${VM_LSM}" \
+            "test \"\$(uname -m)\" = ${{ matrix.vm_arch }} && ${bench_env}bash $PWD/tests/vm/selftest.sh $PWD/bin/rk-sensor $PWD/rk-bpf/build/${{ matrix.build_arch }} $PWD/tools/bpftool $PWD/bin/rk-integration $PWD/bin/rk" \
             2>&1 | tee vm.log
           rc=${PIPESTATUS[0]}
           sed -n '/===RK_SELFTEST_BEGIN===/,/===RK_SELFTEST_END===/p' vm.log \
-            | sed '1d;$d' > "selftest-${{ matrix.kernel }}.json"
+            | sed '1d;$d' > "selftest-${{ matrix.report_prefix }}${{ matrix.kernel }}.json"
           sed -n '/===RK_INTEGRATION_BEGIN===/,/===RK_INTEGRATION_END===/p' vm.log \
-            | sed '1d;$d' > "integration-${{ matrix.kernel }}.json"
+            | sed '1d;$d' > "integration-${{ matrix.report_prefix }}${{ matrix.kernel }}.json"
           sed -n '/===RK_AGENT_BEGIN===/,/===RK_AGENT_END===/p' vm.log \
-            | sed '1d;$d' > "agent-${{ matrix.kernel }}.json"
+            | sed '1d;$d' > "agent-${{ matrix.report_prefix }}${{ matrix.kernel }}.json"
           sed -n '/===RK_RESILIENCE_BEGIN===/,/===RK_RESILIENCE_END===/p' vm.log \
-            | sed '1d;$d' > "resilience-${{ matrix.kernel }}.json"
+            | sed '1d;$d' > "resilience-${{ matrix.report_prefix }}${{ matrix.kernel }}.json"
           sed -n '/===RK_CONFORMANCE_BEGIN===/,/===RK_CONFORMANCE_END===/p' vm.log \
-            | sed '1d;$d' > "conformance-${{ matrix.kernel }}.json"
+            | sed '1d;$d' > "conformance-${{ matrix.report_prefix }}${{ matrix.kernel }}.json"
           sed -n '/===RK_OBSERVABILITY_BEGIN===/,/===RK_OBSERVABILITY_END===/p' vm.log \
-            | sed '1d;$d' > "observability-${{ matrix.kernel }}.json"
+            | sed '1d;$d' > "observability-${{ matrix.report_prefix }}${{ matrix.kernel }}.json"
           sed -n '/===RK_UPGRADE_BEGIN===/,/===RK_UPGRADE_END===/p' vm.log \
-            | sed '1d;$d' > "upgrade-${{ matrix.kernel }}.json"
+            | sed '1d;$d' > "upgrade-${{ matrix.report_prefix }}${{ matrix.kernel }}.json"
           sed -n '/===RK_BENCH_BEGIN===/,/===RK_BENCH_END===/p' vm.log \
-            | sed '1d;$d' > "bench-${{ matrix.kernel }}.json"
+            | sed '1d;$d' > "bench-${{ matrix.report_prefix }}${{ matrix.kernel }}.json"
           if [ "$rc" -ne 0 ]; then
-            .github/scripts/annotate.sh vm.log "Linux ${{ matrix.kernel }}"
-            python3 - "selftest-${{ matrix.kernel }}.json" "integration-${{ matrix.kernel }}.json" "agent-${{ matrix.kernel }}.json" "resilience-${{ matrix.kernel }}.json" "conformance-${{ matrix.kernel }}.json" "observability-${{ matrix.kernel }}.json" "upgrade-${{ matrix.kernel }}.json" <<'PY'
+            .github/scripts/annotate.sh vm.log "Linux ${{ matrix.kernel }}${{ matrix.name_suffix }}"
+            python3 - "selftest-${{ matrix.report_prefix }}${{ matrix.kernel }}.json" "integration-${{ matrix.report_prefix }}${{ matrix.kernel }}.json" "agent-${{ matrix.report_prefix }}${{ matrix.kernel }}.json" "resilience-${{ matrix.report_prefix }}${{ matrix.kernel }}.json" "conformance-${{ matrix.report_prefix }}${{ matrix.kernel }}.json" "observability-${{ matrix.report_prefix }}${{ matrix.kernel }}.json" "upgrade-${{ matrix.report_prefix }}${{ matrix.kernel }}.json" <<'PY'
           import json, os, sys
           for fname in sys.argv[1:]:
             if os.path.exists(fname) and os.path.getsize(fname) > 0:
@@ -341,15 +393,15 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: selftest-${{ matrix.kernel }}
+          name: selftest-${{ matrix.report_prefix }}${{ matrix.kernel }}
           path: |
-            selftest-${{ matrix.kernel }}.json
-            integration-${{ matrix.kernel }}.json
-            agent-${{ matrix.kernel }}.json
-            resilience-${{ matrix.kernel }}.json
-            conformance-${{ matrix.kernel }}.json
-            observability-${{ matrix.kernel }}.json
-            upgrade-${{ matrix.kernel }}.json
+            selftest-${{ matrix.report_prefix }}${{ matrix.kernel }}.json
+            integration-${{ matrix.report_prefix }}${{ matrix.kernel }}.json
+            agent-${{ matrix.report_prefix }}${{ matrix.kernel }}.json
+            resilience-${{ matrix.report_prefix }}${{ matrix.kernel }}.json
+            conformance-${{ matrix.report_prefix }}${{ matrix.kernel }}.json
+            observability-${{ matrix.report_prefix }}${{ matrix.kernel }}.json
+            upgrade-${{ matrix.report_prefix }}${{ matrix.kernel }}.json
             vm.log
           if-no-files-found: warn
 
@@ -357,8 +409,8 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: bench-${{ matrix.kernel }}
-          path: bench-${{ matrix.kernel }}.json
+          name: bench-${{ matrix.report_prefix }}${{ matrix.kernel }}
+          path: bench-${{ matrix.report_prefix }}${{ matrix.kernel }}.json
           if-no-files-found: warn
 
   bench-report:
@@ -371,7 +423,7 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: bench-*
+          pattern: bench-[0-9]*
           merge-multiple: true
           path: bench/
 
@@ -385,6 +437,32 @@ jobs:
           cat bench-report.md >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: always()
+        with:
+          pattern: bench-arm64-*
+          merge-multiple: true
+          path: bench-arm64/
+
+      # TCG timing is not comparable to the existing x86 KVM thresholds.
+      # The ARM suite still runs the same benchmarks and gates event loss;
+      # report latency until an ARM-specific baseline can be reviewed.
+      - name: Report ARM benchmark and gate event loss
+        if: always()
+        run: |
+          set -o pipefail
+          for kernel in 6.6 6.12 6.18; do
+            test -s "bench-arm64/bench-arm64-$kernel.json" || {
+              echo "::error::Missing ARM benchmark for Linux $kernel"; exit 1;
+            }
+          done
+          printf '%s\n' '{"version":1,"zero_loss_at_sustained_rate":true}' > arm64-budget.json
+          python3 tests/bench/gate.py arm64-budget.json bench-arm64/*.json | tee bench-arm64-report.md
+          rc=${PIPESTATUS[0]}
+          printf "\n## ARM64 benchmark (timings report-only)\n" >> "$GITHUB_STEP_SUMMARY"
+          cat bench-arm64-report.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -392,6 +470,8 @@ jobs:
           path: |
             bench-report.md
             bench/
+            bench-arm64-report.md
+            bench-arm64/
           if-no-files-found: warn
 
   k8s:
@@ -613,7 +693,7 @@ jobs:
       - name: Check the reports
         run: |
           set -o pipefail
-          python3 tests/traceability.py reports --kernels 5.15,6.1,6.6,6.12,6.18 \
+          python3 tests/traceability.py reports --kernels 5.15,6.1,6.6,6.12,6.18,arm64-6.6,arm64-6.12,arm64-6.18 \
             --distros ubuntu-24.04,rockylinux-9 reports/ \
             | tee -a "$GITHUB_STEP_SUMMARY"
 
