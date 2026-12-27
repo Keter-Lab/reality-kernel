@@ -53,4 +53,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 # pulls in azul-layout for HTML/table rendering (unused here) and its own
 # dependency on MPL-2.0-licensed azul-simplecss, which deny.toml does not
 # allow.
-printpdf = { version = "0.13", default-features = false }
+printpdf = { version = "0.14", default-features = false }
