@@ -60,6 +60,6 @@ jobs:
             GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" \
             GAUNTLET_MODE=compare \
             GAUNTLET_TOOL=firejail \
-            GAUNTLET_WRAP="firejail --quiet --profile=/etc/firejail/default.profile --" \
+            GAUNTLET_WRAP="firejail --quiet --profile=/etc/firejail/default.profile" \
             GAUNTLET_RUN_USER=gauntlet \
             bash ./scenarios/escape-gauntlet/run.sh
