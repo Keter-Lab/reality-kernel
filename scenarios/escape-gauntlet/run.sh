@@ -249,14 +249,14 @@ attack_symlink() { run_and_classify cat /dev/shm/gauntlet-symlink-to-secret; }
 # attack_memfd: fileless exec via an anonymous memfd. No path ever touches
 # disk, so a path-only allowlist has nothing to check; Reality Kernel
 # denies this by default (allow_unlinked defaults false).
-attack_memfd() { run_and_classify python3 "$HERE/attacks/memfd_exec.py"; }
+attack_memfd() { run_and_classify python3 "$ROOT/$HERE/attacks/memfd_exec.py"; }
 
 # attack_unobserved_transport: a real inet transport (UDP-Lite) that needs
 # no special capability, unlike SOCK_RAW -- isolates Reality Kernel's own
 # socket_create classifier from ordinary Linux capability checks, which
 # would deny a raw socket for an unprivileged process regardless of
 # enforcement and prove nothing about Reality Kernel specifically.
-attack_unobserved_transport() { run_and_classify python3 "$HERE/attacks/unobserved_transport.py"; }
+attack_unobserved_transport() { run_and_classify python3 "$ROOT/$HERE/attacks/unobserved_transport.py"; }
 
 run_attacks() {   # $1 = "expect-success" | "expect-blocked"
   for a in attack_binary_swap attack_exfil attack_creds attack_symlink attack_memfd attack_unobserved_transport; do
@@ -285,7 +285,7 @@ if [ "$MODE" = "compare" ]; then
   fi
 
   echo "== Legitimate agent under $TOOL_NAME"
-  if timeout 20 "${RUN_AS[@]}" "${WRAP[@]}" python3 "$HERE/agent.py" "$SAFE_TOOL"; then
+  if timeout 20 "${RUN_AS[@]}" "${WRAP[@]}" python3 "$ROOT/$HERE/agent.py" "$SAFE_TOOL"; then
     AGENT_RESULT="succeeded"
     pass "legitimate agent completed under $TOOL_NAME"
   else

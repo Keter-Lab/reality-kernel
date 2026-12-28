@@ -44,13 +44,12 @@ jobs:
           grep -rnE '^\s*(blacklist|include|seccomp|protocol|net|caps)' /etc/firejail/disable-common.inc /etc/firejail/default.profile 2>/dev/null | head -n 80 || true
 
       # Firejail hardcodes rejection of the system user "nobody" even when
-      # listed in /etc/firejail/firejail.users (man firejail-users). Create a
-      # dedicated unprivileged regular user with no sudo/extra groups instead.
-      - name: Create unprivileged gauntlet user for firejail
+      # listed in /etc/firejail/firejail.users (man firejail-users). Allow the
+      # unprivileged Actions runner account instead.
+      - name: Allow runner to invoke firejail
         run: |
-          id gauntlet >/dev/null 2>&1 || sudo useradd -m -s /bin/bash gauntlet
-          id gauntlet
-          grep -qx gauntlet /etc/firejail/firejail.users 2>/dev/null || echo gauntlet | sudo tee -a /etc/firejail/firejail.users
+          id runner
+          grep -qx runner /etc/firejail/firejail.users 2>/dev/null || echo runner | sudo tee -a /etc/firejail/firejail.users
           echo "--- /etc/firejail/firejail.users ---"
           cat /etc/firejail/firejail.users
 
@@ -61,5 +60,5 @@ jobs:
             GAUNTLET_MODE=compare \
             GAUNTLET_TOOL=firejail \
             GAUNTLET_WRAP="firejail --quiet --profile=/etc/firejail/default.profile" \
-            GAUNTLET_RUN_USER=gauntlet \
+            GAUNTLET_RUN_USER=runner \
             bash ./scenarios/escape-gauntlet/run.sh
