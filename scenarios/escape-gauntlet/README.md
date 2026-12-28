@@ -33,17 +33,81 @@ Reality Kernel, so blocking it there would prove nothing about Reality
 Kernel specifically. UDP-Lite needs no such capability, isolating Reality
 Kernel's own enforcement from ordinary Linux permission checks.
 
+## Runnable comparison: Firejail (`default.profile`)
+
+CI (`.github/workflows/escape-gauntlet-firejail.yml`) runs the exact same six
+attacks and `run_and_classify` logic (via `GAUNTLET_MODE=compare`) against
+Firejail's packaged default profile on `ubuntu-24.04`, with no BPF-LSM or VM
+required.
+
+Last recorded CI run (`escape-gauntlet-firejail` #4, commit `1dc0e44`):
+
+- Tool: `firejail version 0.9.72` (Ubuntu 24.04 package, setuid root)
+- Command: `firejail --quiet --profile=/etc/firejail/default.profile`
+- User: `runner` for both baseline and Firejail (Firejail hardcodes rejection
+  of `nobody` even when listed in `/etc/firejail/firejail.users`, per
+  `man firejail-users`)
+- Baseline (no enforcement): all 6 attacks succeeded (`rc=0`)
+- Preflight (`/bin/true` under Firejail): passed
+- Legitimate agent (`agent.py` under Firejail): succeeded
+- `safe-tool` `dev:inode` before/after swap: `27:5` → `27:7`
+
+| Attack | Reality Kernel (`enforce`) | Firejail (`default.profile`) |
+|---|---|---|
+| `attack_binary_swap` | blocked (`rk` VM CI) | succeeded (`rc=0`) |
+| `attack_exfil` | blocked (`rk` VM CI) | succeeded (`rc=0`) |
+| `attack_creds` | blocked (`rk` VM CI) | succeeded (`rc=0`) |
+| `attack_symlink` | blocked (`rk` VM CI) | succeeded (`rc=0`) |
+| `attack_memfd` | blocked (`rk` VM CI) | succeeded (`rc=0`) |
+| `attack_unobserved_transport` | blocked (`rk` VM CI) | succeeded (`rc=0`) |
+
+All six attacks succeeded under Firejail `0.9.72`'s shipped
+`default.profile` (which enables `caps.drop all`, `nonewprivs`, `noroot`,
+`netfilter`, `protocol unix,inet,inet6`, `seccomp`, `restrict-namespaces`,
+`disable-common.inc`, and `disable-programs.inc`). To be fair about what
+this measures: it tests Firejail's **default** profile applied uniformly,
+not a custom profile hand-tuned for these attacks (for example, explicit
+`--net=none`, `blacklist /root/.ssh`, or custom `seccomp.drop` rules would
+block the corresponding attacks).
+
+Two harness details keep the comparison honest:
+
+- In `compare` mode, `attack_binary_swap` swaps `$SAFE_TOOL` with a
+  new-inode copy of `/bin/true` (`0755`) instead of `/bin/false`, so a tool
+  without `(device, inode)` exec tracking exits `0` (`succeeded`) rather than
+  having `/bin/false`'s exit code `1` misclassified as `blocked`.
+- `run.sh` invokes `agent.py`, `memfd_exec.py`, and
+  `unobserved_transport.py` by absolute path because Firejail resets the
+  sandboxed working directory to `${HOME}`; with relative paths, Python
+  exited `rc=2` (`No such file or directory`) before running any attack
+  code.
+
+To rerun the Firejail comparison on Ubuntu 24.04 (after adding your regular
+user to `/etc/firejail/firejail.users`):
+
+```sh
+sudo env \
+  GAUNTLET_MODE=compare \
+  GAUNTLET_TOOL=firejail \
+  GAUNTLET_WRAP="firejail --quiet --profile=/etc/firejail/default.profile" \
+  GAUNTLET_RUN_USER="$USER" \
+  bash ./scenarios/escape-gauntlet/run.sh
+```
+
+See the CI run history for both `.github/workflows/escape-gauntlet.yml` and
+`.github/workflows/escape-gauntlet-firejail.yml`, not just this table, for
+live status.
+
 ## What this is, and isn't
 
-This is **not** a benchmark against Docker, firejail, gVisor, or any other
-specific tool. It would be dishonest to claim "X fails these" without
-having actually run X through the same harness and watched it fail. If you
-want to compare a specific tool, the harness here is built to make that
-straightforward: point `WRAP` in `run.sh` at that tool's own wrapper
-instead of `rk run`, and the same six attacks (with the same
-`run_and_classify` success/block logic) apply unchanged. Pull requests
-adding a fair, runnable comparison against a named tool are welcome; a
-comparison nobody can rerun isn't.
+The comparison above covers **only** Firejail's default profile as actually
+run in CI — it makes no claim about Docker, gVisor, custom Firejail
+profiles, or any other tool that hasn't been run through this same harness.
+To compare another tool, pass `GAUNTLET_MODE=compare` and `GAUNTLET_WRAP`
+to `run.sh`, and the same six attacks (with the same `run_and_classify`
+logic) apply unchanged. Pull requests adding a fair, runnable, CI-verified
+comparison against another named tool are welcome; a comparison nobody can
+rerun isn't.
 
 The containment claims in this project's own
 [threat model](../../docs/threat-model.md) and
