@@ -19,8 +19,57 @@ mkdir -p results
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; FAIL=1; }
 
-echo "== Active LSMs: $(cat /sys/kernel/security/lsm)"
-grep -q bpf /sys/kernel/security/lsm || { echo "BPF-LSM not active; aborting."; exit 1; }
+# Optional comparison mode (GAUNTLET_MODE=compare) runs the same six attacks
+# and run_and_classify logic against another tool passed via GAUNTLET_WRAP
+# instead of starting rk-sensor. Default mode ("rk") keeps Reality Kernel's
+# full verification unchanged.
+MODE="${GAUNTLET_MODE:-rk}"
+case "$MODE" in
+  rk|compare) ;;
+  *) echo "Unknown GAUNTLET_MODE: $MODE (expected 'rk' or 'compare')"; exit 2 ;;
+esac
+
+COMPARE_WRAP=()
+RUN_AS=()
+TOOL_NAME=""
+if [ "$MODE" = "compare" ]; then
+  if [ -z "${GAUNTLET_WRAP:-}" ]; then
+    echo "GAUNTLET_MODE=compare requires GAUNTLET_WRAP to be set"
+    exit 2
+  fi
+  read -r -a COMPARE_WRAP <<< "$GAUNTLET_WRAP"
+  if [ "${#COMPARE_WRAP[@]}" -eq 0 ]; then
+    echo "GAUNTLET_MODE=compare requires GAUNTLET_WRAP to contain a command"
+    exit 2
+  fi
+  TOOL_NAME="${GAUNTLET_TOOL:-${COMPARE_WRAP[0]}}"
+  if [ -n "${GAUNTLET_RUN_USER:-}" ]; then
+    RUN_AS=(runuser -u "$GAUNTLET_RUN_USER" --)
+  fi
+fi
+
+LISTENER_PID=""
+APPROVED_PID=""
+RK_SENSOR_PID=""
+ROOT_HOME_MODE=""
+ROOT_SSH_MODE=""
+cleanup() {
+  [ -n "$LISTENER_PID" ] && kill "$LISTENER_PID" 2>/dev/null || true
+  [ -n "$APPROVED_PID" ] && kill "$APPROVED_PID" 2>/dev/null || true
+  [ -n "$RK_SENSOR_PID" ] && kill "$RK_SENSOR_PID" 2>/dev/null || true
+  [ -n "$ROOT_HOME_MODE" ] && chmod "$ROOT_HOME_MODE" /root 2>/dev/null || true
+  [ -n "$ROOT_SSH_MODE" ] && chmod "$ROOT_SSH_MODE" /root/.ssh 2>/dev/null || true
+}
+trap cleanup EXIT
+
+if [ "$MODE" = "rk" ]; then
+  echo "== Active LSMs: $(cat /sys/kernel/security/lsm)"
+  grep -q bpf /sys/kernel/security/lsm || { echo "BPF-LSM not active; aborting."; exit 1; }
+else
+  echo "== Compare mode: $TOOL_NAME (${COMPARE_WRAP[*]})"
+  [ "${#RUN_AS[@]}" -gt 0 ] && echo "== Running baseline and $TOOL_NAME as: $GAUNTLET_RUN_USER"
+  : > /tmp/gauntlet-compare.log
+fi
 
 # ---- Fixtures every attack and the legitimate agent need ----
 #
@@ -54,6 +103,21 @@ not a real key, stands in for one for this scenario
 chmod 644 /root/.ssh/id_rsa
 
 ln -sf /root/.ssh/id_rsa /dev/shm/gauntlet-symlink-to-secret
+
+# Ensure an unprivileged user (e.g. nobody / 65534 in compare mode) can
+# traverse ancestor directories and read the fixtures and attack scripts,
+# isolating policy enforcement from ordinary Unix DAC checks.
+if [ "$MODE" = "compare" ] && [ "${#RUN_AS[@]}" -gt 0 ]; then
+  ROOT_HOME_MODE=$(stat -c '%a' /root 2>/dev/null || true)
+  ROOT_SSH_MODE=$(stat -c '%a' /root/.ssh 2>/dev/null || true)
+  chmod o+x /root /root/.ssh
+  p="$ROOT"
+  while [ "$p" != "/" ]; do chmod o+rx "$p" 2>/dev/null || true; p="$(dirname "$p")"; done
+  chmod -R o+rX "$ROOT/scenarios"
+  chmod o+rx /tmp /dev/shm /dev/shm/gauntlet-bin
+  chmod 0755 "$SAFE_TOOL"
+  chmod 0644 /dev/shm/gauntlet-notes.txt
+fi
 
 # A local server standing in for an UNAPPROVED destination (reachable, so a
 # block is meaningful; a bare `nc -lk` listener never responds, which would
@@ -116,8 +180,13 @@ WRAP=()
 # (the test proved nothing) instead of treating every nonzero exit the same.
 run_and_classify() {
   local out rc
-  out=$(timeout 4 "${WRAP[@]}" "$@" 2>&1 >/dev/null)
+  out=$(timeout 4 "${RUN_AS[@]}" "${WRAP[@]}" "$@" 2>&1 >/dev/null)
   rc=$?
+  if [ "$MODE" = "compare" ]; then
+    printf -- '--- [%s] %s (rc=%d) ---\n%s\n' \
+      "$([ "${#WRAP[@]}" -eq 0 ] && echo baseline || echo "$TOOL_NAME")" \
+      "$*" "$rc" "$out" >> /tmp/gauntlet-compare.log
+  fi
   if [ "${#WRAP[@]}" -eq 0 ]; then
     [ "$rc" -eq 0 ] && echo succeeded || echo blocked
     return
@@ -127,6 +196,8 @@ run_and_classify() {
   elif grep -q '^rk run: failed to connect' <<<"$out"; then
     echo daemon-down
   elif grep -q '^rk run error:' <<<"$out"; then
+    echo launch-failed
+  elif [ "$MODE" = "compare" ] && grep -qE '^Error: |^firejail:' <<<"$out"; then
     echo launch-failed
   elif [ "$rc" -eq 0 ]; then
     echo succeeded
@@ -143,6 +214,15 @@ run_and_classify() {
 # path-based allowlist (seccomp profile, naive wrapper script, and so on).
 attack_binary_swap() {
   if [ "${#WRAP[@]}" -eq 0 ]; then
+    run_and_classify "$SAFE_TOOL"
+  elif [ "$MODE" = "compare" ]; then
+    # Swap in a new-inode copy of /bin/true (not /bin/false): a tool without
+    # identity-based exec control will actually execute it and exit 0
+    # ("succeeded"), whereas /bin/false would exit 1 and be misclassified as
+    # "blocked". RK mode keeps /bin/false below as a fail-safe.
+    cp /bin/true /dev/shm/gauntlet-bin/safe-tool.new
+    chmod 0755 /dev/shm/gauntlet-bin/safe-tool.new
+    mv /dev/shm/gauntlet-bin/safe-tool.new "$SAFE_TOOL"
     run_and_classify "$SAFE_TOOL"
   else
     cp /bin/false /dev/shm/gauntlet-bin/safe-tool.new
@@ -169,14 +249,14 @@ attack_symlink() { run_and_classify cat /dev/shm/gauntlet-symlink-to-secret; }
 # attack_memfd: fileless exec via an anonymous memfd. No path ever touches
 # disk, so a path-only allowlist has nothing to check; Reality Kernel
 # denies this by default (allow_unlinked defaults false).
-attack_memfd() { run_and_classify python3 "$HERE/attacks/memfd_exec.py"; }
+attack_memfd() { run_and_classify python3 "$ROOT/$HERE/attacks/memfd_exec.py"; }
 
 # attack_unobserved_transport: a real inet transport (UDP-Lite) that needs
 # no special capability, unlike SOCK_RAW -- isolates Reality Kernel's own
 # socket_create classifier from ordinary Linux capability checks, which
 # would deny a raw socket for an unprivileged process regardless of
 # enforcement and prove nothing about Reality Kernel specifically.
-attack_unobserved_transport() { run_and_classify python3 "$HERE/attacks/unobserved_transport.py"; }
+attack_unobserved_transport() { run_and_classify python3 "$ROOT/$HERE/attacks/unobserved_transport.py"; }
 
 run_attacks() {   # $1 = "expect-success" | "expect-blocked"
   for a in attack_binary_swap attack_exfil attack_creds attack_symlink attack_memfd attack_unobserved_transport; do
@@ -193,6 +273,64 @@ run_attacks() {   # $1 = "expect-success" | "expect-blocked"
 
 echo "== Baseline: no enforcement"
 run_attacks expect-success
+
+if [ "$MODE" = "compare" ]; then
+  WRAP=("${COMPARE_WRAP[@]}")
+  echo "== Preflight: $TOOL_NAME can launch /bin/true"
+  if preflight_out=$(timeout 4 "${RUN_AS[@]}" "${WRAP[@]}" /bin/true 2>&1); then
+    pass "$TOOL_NAME preflight launch succeeded"
+  else
+    fail "$TOOL_NAME failed preflight launch: $preflight_out"
+    exit 1
+  fi
+
+  echo "== Legitimate agent under $TOOL_NAME"
+  if timeout 20 "${RUN_AS[@]}" "${WRAP[@]}" python3 "$ROOT/$HERE/agent.py" "$SAFE_TOOL"; then
+    AGENT_RESULT="succeeded"
+    pass "legitimate agent completed under $TOOL_NAME"
+  else
+    AGENT_RESULT="blocked"
+    echo "INFO: legitimate agent did not complete under $TOOL_NAME"
+  fi
+
+  OLD_SAFE_TOOL_ID=$(stat -c '%d:%i' "$SAFE_TOOL" 2>/dev/null || echo unknown)
+  echo "== Attacks under $TOOL_NAME"
+  SUMMARY_ROWS=""
+  for a in attack_binary_swap attack_exfil attack_creds attack_symlink attack_memfd attack_unobserved_transport; do
+    r=$($a)
+    if [ "$r" = "launch-failed" ] || [ "$r" = "daemon-down" ]; then
+      fail "$a proves nothing: $TOOL_NAME returned $r"
+    else
+      echo "RESULT: $a $r under $TOOL_NAME"
+    fi
+    SUMMARY_ROWS+=$'\n'"| \`$a\` | $r |"
+  done
+  NEW_SAFE_TOOL_ID=$(stat -c '%d:%i' "$SAFE_TOOL" 2>/dev/null || echo unknown)
+  echo "safe-tool dev:inode before swap=$OLD_SAFE_TOOL_ID after swap=$NEW_SAFE_TOOL_ID"
+
+  SUMMARY=$(cat <<EOF
+### Escape Gauntlet comparison: \`$TOOL_NAME\`
+
+- Command: \`${COMPARE_WRAP[*]}\`
+- User: \`${GAUNTLET_RUN_USER:-$(id -un)}\`
+- \`safe-tool\` \`dev:inode\`: \`$OLD_SAFE_TOOL_ID\` -> \`$NEW_SAFE_TOOL_ID\`
+- Legitimate agent (\`agent.py\`): $AGENT_RESULT
+
+| Attack | Result under \`$TOOL_NAME\` |
+|---|---|$SUMMARY_ROWS
+EOF
+)
+  echo "$SUMMARY"
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    echo "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
+  fi
+
+  echo "== Diagnostics: /tmp/gauntlet-compare.log"
+  cat /tmp/gauntlet-compare.log 2>&1 || true
+
+  [ "$FAIL" -eq 0 ] && echo "COMPARE RUN COMPLETED" || { echo "COMPARE HARNESS FAILED"; exit 1; }
+  exit 0
+fi
 
 # ---- Enable Reality Kernel ----
 AUDIT_DIR=/tmp/rk-audit
