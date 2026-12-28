@@ -43,6 +43,12 @@ jobs:
           echo "--- ssh / seccomp / net directives in default profile includes ---"
           grep -rnE '^\s*(blacklist|include|seccomp|protocol|net|caps)' /etc/firejail/disable-common.inc /etc/firejail/default.profile 2>/dev/null | head -n 80 || true
 
+      - name: Allow nobody to invoke firejail
+        run: |
+          grep -qx nobody /etc/firejail/firejail.users 2>/dev/null || echo nobody | sudo tee -a /etc/firejail/firejail.users
+          echo "--- /etc/firejail/firejail.users ---"
+          cat /etc/firejail/firejail.users
+
       - name: Run the six attacks against firejail's default profile
         run: |
           sudo env \
