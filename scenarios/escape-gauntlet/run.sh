@@ -38,6 +38,10 @@ if [ "$MODE" = "compare" ]; then
     exit 2
   fi
   read -r -a COMPARE_WRAP <<< "$GAUNTLET_WRAP"
+  if [ "${#COMPARE_WRAP[@]}" -eq 0 ]; then
+    echo "GAUNTLET_MODE=compare requires GAUNTLET_WRAP to contain a command"
+    exit 2
+  fi
   TOOL_NAME="${GAUNTLET_TOOL:-${COMPARE_WRAP[0]}}"
   if [ -n "${GAUNTLET_RUN_USER:-}" ]; then
     RUN_AS=(runuser -u "$GAUNTLET_RUN_USER" --)
