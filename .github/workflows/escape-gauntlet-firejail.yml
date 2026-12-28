@@ -1,0 +1,54 @@
+name: escape-gauntlet-firejail
+
+# Escape Gauntlet comparison against firejail's default profile
+# (scenarios/escape-gauntlet/README.md). Runs the same six attacks and
+# run_and_classify logic via GAUNTLET_MODE=compare directly on ubuntu-24.04
+# so the README comparison numbers come from real, rerunnable CI runs.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "scenarios/escape-gauntlet/**"
+      - ".github/workflows/escape-gauntlet-firejail.yml"
+  pull_request:
+    paths:
+      - "scenarios/escape-gauntlet/**"
+      - ".github/workflows/escape-gauntlet-firejail.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  firejail-comparison:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install firejail and curl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y firejail curl
+
+      - name: Check run.sh syntax
+        run: bash -n scenarios/escape-gauntlet/run.sh
+
+      - name: Record firejail version and default profile
+        run: |
+          firejail --version
+          ls -la /usr/bin/firejail
+          echo "--- /etc/firejail/default.profile ---"
+          cat /etc/firejail/default.profile
+          echo "--- ssh / seccomp / net directives in default profile includes ---"
+          grep -rnE '^\s*(blacklist|include|seccomp|protocol|net|caps)' /etc/firejail/disable-common.inc /etc/firejail/default.profile 2>/dev/null | head -n 80 || true
+
+      - name: Run the six attacks against firejail's default profile
+        run: |
+          sudo env \
+            GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" \
+            GAUNTLET_MODE=compare \
+            GAUNTLET_TOOL=firejail \
+            GAUNTLET_WRAP="firejail --quiet --profile=/etc/firejail/default.profile --" \
+            GAUNTLET_RUN_USER=nobody \
+            bash ./scenarios/escape-gauntlet/run.sh
