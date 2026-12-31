@@ -2,6 +2,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use rk_agentd::client::{ApplyOutcome, Client};
 use rk_agentd::protocol::{AgentStatusInfo, DaemonStatus};
+use rk_policy::net::{Action, Mode};
+use rk_policy::summary::{NetworkRule, ProfileSummary};
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom};
@@ -55,6 +57,9 @@ enum Commands {
     },
     /// Query daemon status, active policy, running agents, and capabilities
     Status {
+        /// Also show what each active profile allows and denies
+        #[arg(long)]
+        policy: bool,
         /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
@@ -241,7 +246,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Commands::Status { json } => match run_status(json) {
+        Commands::Status { policy, json } => match run_status(policy, json) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("rk status error: {e:#}");
@@ -750,10 +755,14 @@ fn run_policy(command: PolicyCommands) -> Result<()> {
     Ok(())
 }
 
-fn run_status(as_json: bool) -> Result<()> {
+fn run_status(with_policy: bool, as_json: bool) -> Result<()> {
     let client = Client::connect(None)
         .context("failed to connect to rk-sensor daemon (is rk-sensor running?)")?;
-    let status = client.status()?;
+    let status = if with_policy {
+        client.status_with_policy()?
+    } else {
+        client.status()?
+    };
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&status)?);
@@ -809,6 +818,13 @@ fn print_human_status(status: &DaemonStatus) {
         }
     }
     println!();
+    if let Some(profiles) = &status.profiles {
+        println!("Policy ({} profiles):", profiles.len());
+        for p in profiles {
+            print!("{}", profile_text(p));
+        }
+        println!();
+    }
     println!("Capabilities:");
     for cap in &status.capabilities {
         println!(
@@ -848,6 +864,104 @@ fn print_agent_status(a: &AgentStatusInfo) {
     );
 }
 
+/// One profile of `rk status --policy`, with the keys of a policy file.
+fn profile_text(p: &ProfileSummary) -> String {
+    let verdict = |a: Action| match a {
+        Action::Allow => "allow",
+        Action::Deny => "deny",
+    };
+    let mut lines = vec![format!("  - {}:", p.name)];
+    let mut key = |name: &str, value: String| lines.push(format!("    {name:<13}: {value}"));
+    key(
+        "mode",
+        match p.mode {
+            Mode::Enforce => "enforce".into(),
+            Mode::Audit => "audit (violations are reported, not blocked)".into(),
+        },
+    );
+
+    key(
+        "network",
+        format!(
+            "default {}, raw sockets {}",
+            verdict(p.network.default),
+            if p.network.deny_raw_sockets {
+                "denied"
+            } else {
+                "allowed"
+            }
+        ),
+    );
+    for r in &p.network.allow {
+        key("  allow", network_rule_text(r));
+    }
+    for r in &p.network.deny {
+        key("  deny", network_rule_text(r));
+    }
+
+    match &p.exec {
+        None => key("exec", "every program allowed (no exec section)".into()),
+        Some(e) => {
+            key(
+                "exec",
+                format!(
+                    "default {}, unlinked files {}",
+                    verdict(e.default),
+                    if e.allow_unlinked {
+                        "allowed"
+                    } else {
+                        "denied"
+                    }
+                ),
+            );
+            for path in &e.allow {
+                key("  allow", path.clone());
+            }
+            for path in &e.allow_dirs {
+                key("  allow_dirs", path.clone());
+            }
+        }
+    }
+
+    key(
+        "files",
+        format!(
+            "allowed unless denied below, exec allowlist {}",
+            if p.files.protect_exec_allowlist {
+                "write-protected"
+            } else {
+                "not write-protected"
+            }
+        ),
+    );
+    for f in &p.files.deny {
+        key(
+            "  deny",
+            format!(
+                "{}{} [{}]{}",
+                f.path,
+                if f.subtree { " (subtree)" } else { "" },
+                f.access.join(","),
+                if f.optional { " (built-in)" } else { "" }
+            ),
+        );
+    }
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+/// `10.20.0.0/16 ports 443,8000-8100 tcp`; ports and protocol only if limited.
+fn network_rule_text(r: &NetworkRule) -> String {
+    let mut out = r.cidr.clone();
+    if r.ports != ["*"] {
+        out.push_str(&format!(" ports {}", r.ports.join(",")));
+    }
+    if r.proto != ["any"] {
+        out.push_str(&format!(" {}", r.proto.join("+")));
+    }
+    out
+}
+
 fn yes_no(v: bool) -> &'static str {
     if v {
         "yes"
@@ -874,6 +988,60 @@ mod tests {
         assert!(parse_max_runtime("-2h").is_err());
         assert!(parse_max_runtime("10").is_err());
         assert!(parse_max_runtime("999999999999999999999h").is_err());
+    }
+
+    fn profile_lines(text: &str) -> String {
+        let policy = rk_policy::net::parse(text, &mut Default::default()).unwrap();
+        profile_text(&ProfileSummary::from(&policy.profiles[0]))
+    }
+
+    #[test]
+    fn status_policy_prints_what_a_profile_allows() {
+        let out = profile_lines(
+            r#"
+            [profiles.agent]
+            mode = "enforce"
+            network.default = "deny"
+            network.include = []
+            exec.allow = ["/usr/bin/git"]
+            exec.allow_dirs = ["/usr/lib/git-core"]
+            files.include = []
+
+            [[profiles.agent.network.allow]]
+            cidr = "10.20.0.0/16"
+            ports = ["443", "8000-8100"]
+            proto = ["tcp"]
+
+            [[profiles.agent.files.deny]]
+            path = "/home/agent/.ssh"
+            subtree = true
+            access = ["read", "write"]
+            "#,
+        );
+        assert_eq!(
+            out,
+            "  - agent:
+    mode         : enforce
+    network      : default deny, raw sockets denied
+      allow      : 10.20.0.0/16 ports 443,8000-8100 tcp
+    exec         : default deny, unlinked files denied
+      allow      : /usr/bin/git
+      allow_dirs : /usr/lib/git-core
+    files        : allowed unless denied below, exec allowlist write-protected
+      deny       : /home/agent/.ssh (subtree) [read,write]
+"
+        );
+    }
+
+    #[test]
+    fn status_policy_does_not_hide_what_is_unrestricted() {
+        let out = profile_lines("[profiles.agent]\nmode = \"audit\"\n");
+        assert!(out.contains("audit (violations are reported, not blocked)"));
+        assert!(out.contains("every program allowed (no exec section)"));
+        assert!(
+            out.contains("      deny       : 169.254.169.254/32\n"),
+            "{out}"
+        );
     }
 
     #[test]

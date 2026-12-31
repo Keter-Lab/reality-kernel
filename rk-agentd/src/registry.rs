@@ -241,6 +241,7 @@ impl AgentRegistry {
             counters: Default::default(),
             containers: self.container_count(),
             capabilities,
+            profiles: None,
         }
     }
 }

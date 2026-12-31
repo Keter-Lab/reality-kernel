@@ -23,6 +23,10 @@ and container image. The format follows
 - `rk init` protects more credential files in the starter profile: the
   Vault token, Terraform, Cargo and RubyGems credentials, the 1Password CLI
   config and the `pass` password store.
+- `rk status --policy` shows what each active profile allows and denies:
+  network rules, the exec allowlist and denied files, with the keys of a
+  policy file. With `--json` they are under `profiles`. Plain `rk status` is
+  unchanged. (docs/policy.md)
 - `rk audit tail --profile NAME` prints only the decisions of one profile,
   alongside the `--verdict` and `--session` filters.
 - `rk audit export --since 90d --out FILE.pdf`: a time-ranged compliance

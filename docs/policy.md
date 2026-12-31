@@ -265,6 +265,7 @@ ConfigMap updates). Every route uses the same atomic apply.
 | `rk policy apply FILE` | Atomic apply |
 | `rk policy apply FILE --dry-run` | Parse, compile and resolve, then show the changes. Touches neither the kernel nor the filesystem, and fails exactly where an apply would |
 | `rk policy diff FILE` | Show the changes from the active policy, line by line |
+| `rk status --policy` | Show what each active profile allows and denies, built-in lists included. Add `--json` for the same under `profiles` |
 | `rk policy rollback` | Re-apply the previous policy atomically. Running it twice returns to the newer policy |
 
 An apply that would remove a profile used by a running agent is refused.

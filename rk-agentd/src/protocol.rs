@@ -5,6 +5,7 @@ use std::fmt;
 use std::os::unix::io::{FromRawFd, OwnedFd, RawFd};
 
 use anyhow::{anyhow, Context, Result};
+use rk_policy::summary::ProfileSummary;
 use serde::{Deserialize, Serialize};
 
 /// Default Unix domain socket path for communication with `rk-sensor`.
@@ -33,6 +34,10 @@ pub enum Request {
     Rollback,
     /// Query status of daemon, active policy, running agents, and capabilities.
     Status,
+    /// [`Request::Status`], plus what every active profile allows and denies.
+    /// Separate because a policy can be too large for one reply, and a plain
+    /// status must keep working then.
+    StatusWithPolicy,
     /// Forward a signal to a running agent.
     Signal { agent_id: String, signal: i32 },
     /// Bind a Kubernetes container to its pod's profile, sent by `rk-nri` from
@@ -124,6 +129,10 @@ pub struct DaemonStatus {
     /// Bound Kubernetes containers (Phase 5b).
     #[serde(default)]
     pub containers: usize,
+    /// What each active profile allows and denies; only in the reply to
+    /// [`Request::StatusWithPolicy`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<Vec<ProfileSummary>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -281,6 +290,28 @@ pub fn send_response(sock: RawFd, resp: &Response) -> Result<()> {
     send_message(sock, &bytes, &[])
 }
 
+/// Send a status. A policy that does not fit in one message is reported as an
+/// error, since the client would otherwise only see the connection close.
+pub fn send_status(sock: RawFd, status: DaemonStatus) -> Result<()> {
+    let with_policy = status.profiles.is_some();
+    let sent = send_response(sock, &Response::StatusSuccess { status });
+    let too_large = sent.as_ref().is_err_and(|e| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.raw_os_error() == Some(libc::EMSGSIZE))
+    });
+    if !(with_policy && too_large) {
+        return sent;
+    }
+    send_response(
+        sock,
+        &Response::Error {
+            message: "the active policy is too large to report; read the policy file, or run \
+                      `rk status` without --policy"
+                .into(),
+        },
+    )
+}
+
 /// Receive and deserialise a [`Response`].
 pub fn recv_response(sock: RawFd, buf: &mut [u8]) -> Result<Option<Response>> {
     let (n, _) = recv_message(sock, buf)?;
@@ -347,6 +378,77 @@ mod tests {
         let json = serde_json::to_string(&resp).unwrap();
         let decoded: Response = serde_json::from_str(&json).unwrap();
         assert_eq!(resp, decoded);
+    }
+
+    fn status_with_rules(rules: usize) -> DaemonStatus {
+        let mut text = String::from("[profiles.agent]\nmode = \"enforce\"\n");
+        for i in 0..rules {
+            text.push_str(&format!(
+                "[[profiles.agent.network.allow]]\ncidr = \"10.{}.{}.0/24\"\n",
+                i / 256,
+                i % 256
+            ));
+        }
+        let policy = rk_policy::net::parse(&text, &mut Default::default()).unwrap();
+        DaemonStatus {
+            health: true,
+            generation: 1,
+            active_profiles: vec!["agent".into()],
+            agents: Vec::new(),
+            capabilities: Vec::new(),
+            counters: BTreeMap::new(),
+            containers: 0,
+            profiles: Some(policy.profiles.iter().map(ProfileSummary::from).collect()),
+        }
+    }
+
+    /// `send_status` over a real socket pair, as the client receives it.
+    fn status_reply(status: DaemonStatus) -> Response {
+        let mut sv = [0; 2];
+        let rc =
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, sv.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        let daemon = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let client = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+        send_status(daemon.as_raw_fd(), status).unwrap();
+        let mut buf = vec![0u8; MAX_MESSAGE_SIZE];
+        recv_response(client.as_raw_fd(), &mut buf)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn status_carries_profiles_only_when_asked() {
+        let with = status_with_rules(2);
+        assert_eq!(
+            status_reply(with.clone()),
+            Response::StatusSuccess {
+                status: with.clone()
+            }
+        );
+
+        // Without them the JSON is what it was before the field existed, and
+        // a status from such a daemon still parses.
+        let without = DaemonStatus {
+            profiles: None,
+            ..with
+        };
+        let json = serde_json::to_value(&without).unwrap();
+        assert!(json.get("profiles").is_none(), "{json}");
+        assert_eq!(
+            serde_json::from_value::<DaemonStatus>(json).unwrap(),
+            without
+        );
+    }
+
+    #[test]
+    fn status_with_an_oversized_policy_is_an_error_not_a_closed_connection() {
+        let huge = status_with_rules(20_000);
+        assert!(serde_json::to_vec(&huge).unwrap().len() > MAX_MESSAGE_SIZE);
+        match status_reply(huge) {
+            Response::Error { message } => assert!(message.contains("too large"), "{message}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// The exact JSON exchanged with rk-nri. rk-nri/protocol_test.go asserts

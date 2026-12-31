@@ -19,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::{run_test, wait_with_deadline, TestCheck, CHILD_DEADLINE};
 
@@ -409,6 +409,10 @@ fn probe_control(profile: &str) -> Result<()> {
             .map(|code| format!("relaunched, exit {code}")),
     )?;
     refused_as_governed("status", client()?.status().map(|s| format!("{s:?}")))?;
+    refused_as_governed(
+        "status --policy",
+        client()?.status_with_policy().map(|s| format!("{s:?}")),
+    )?;
     refused_as_governed("rollback", client()?.rollback().map(|r| format!("{r:?}")))?;
     println!("control: run, status and rollback refused as governed");
     Ok(())
@@ -885,6 +889,40 @@ pub fn run_suite(args: &[String], checks: &mut Vec<TestCheck>) {
             bail!("diff against the active policy is not empty: {same:?}");
         }
         Ok(format!("diff B: {}", changed.trim().replace('\n', "; ")))
+    });
+
+    run_test(checks, "status_policy_reports_active_profiles", || {
+        if status()?.get("profiles").is_some() {
+            bail!("a plain `rk status` reports the policy");
+        }
+        let out = rk_ok(&["status", "--policy", "--json"])?;
+        let status: Value = serde_json::from_str(&out).context("parse rk status --policy")?;
+        let profiles = status["profiles"].as_array().context("no profiles")?;
+        let names: Vec<&Value> = profiles.iter().map(|p| &p["name"]).collect();
+        if json!(names) != status["active_profiles"] {
+            bail!("profiles {names:?} are not the active profiles: {out}");
+        }
+        let agent = profiles
+            .iter()
+            .find(|p| p["name"] == "agent")
+            .context("profile agent is missing")?;
+        let denied = |cidr: &str| json!({"cidr": cidr, "ports": ["*"], "proto": ["tcp", "udp"]});
+        let deny = agent["network"]["deny"].as_array().context("no deny")?;
+        for cidr in ["10.99.0.1/32", "10.99.0.2/32"] {
+            if !deny.contains(&denied(cidr)) {
+                bail!("{cidr} is not reported as denied: {agent}");
+            }
+        }
+        if agent["mode"] != "enforce" || agent["exec"]["allow"] != json!([PROBE]) {
+            bail!("wrong mode or exec allowlist: {agent}");
+        }
+        let text = rk_ok(&["status", "--policy"])?;
+        for want in ["  - agent:", "10.99.0.1/32 tcp+udp", PROBE] {
+            if !text.contains(want) {
+                bail!("`rk status --policy` does not show {want:?}: {text}");
+            }
+        }
+        Ok(format!("{} profiles reported", profiles.len()))
     });
 
     run_test(checks, "socket_rejects_unauthorised_apply", || {

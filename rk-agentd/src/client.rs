@@ -223,13 +223,26 @@ impl Client {
 
     /// Query daemon status.
     pub fn status(&self) -> Result<DaemonStatus> {
-        let req = Request::Status;
-        send_request(self.sock.as_raw_fd(), &req, &[])?;
+        self.query_status(&Request::Status)
+    }
+
+    /// Query daemon status and what every active profile allows and denies.
+    pub fn status_with_policy(&self) -> Result<DaemonStatus> {
+        self.query_status(&Request::StatusWithPolicy)
+    }
+
+    fn query_status(&self, req: &Request) -> Result<DaemonStatus> {
+        send_request(self.sock.as_raw_fd(), req, &[])?;
 
         let mut buf = vec![0u8; MAX_MESSAGE_SIZE];
         match recv_response(self.sock.as_raw_fd(), &mut buf)? {
             Some(Response::StatusSuccess { status }) => Ok(status),
             Some(Response::Error { message }) => bail!("{message}"),
+            // A daemon that does not know the request closes the connection.
+            None if *req == Request::StatusWithPolicy => bail!(
+                "rk-sensor closed the connection; it may be older than this `rk` and not \
+                 support --policy"
+            ),
             other => bail!("unexpected response: {other:?}"),
         }
     }

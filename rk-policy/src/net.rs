@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
 
-use ipnet::{IpNet, Ipv6Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of profiles (`RK_MAX_PROFILES` in rk_abi.h).
@@ -77,14 +77,14 @@ pub const BUILTIN_LISTS: &[(&str, &str)] = &[(
     include_str!("../../deploy/policy/cloud-metadata.toml"),
 )];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     Audit,
     Enforce,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Action {
     Allow,
@@ -325,6 +325,17 @@ impl PortRange {
 
     fn contains(&self, port: u16) -> bool {
         (self.lo..=self.hi).contains(&port)
+    }
+}
+
+/// As written in a policy file: `443` or `8000-8100`.
+impl fmt::Display for PortRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.lo == self.hi {
+            write!(f, "{}", self.lo)
+        } else {
+            write!(f, "{}-{}", self.lo, self.hi)
+        }
     }
 }
 
@@ -605,6 +616,19 @@ fn parse_ports(list: &[String]) -> Result<Vec<PortRange>, String> {
             Ok(PortRange { lo, hi })
         })
         .collect()
+}
+
+/// The reverse of [`parse_cidr`]: IPv4 ranges are written as IPv4 again.
+pub(crate) fn cidr_text(net: Ipv6Net) -> String {
+    let v4 = net
+        .network()
+        .to_ipv4_mapped()
+        .zip(net.prefix_len().checked_sub(96))
+        .and_then(|(addr, len)| Ipv4Net::new(addr, len).ok());
+    match v4 {
+        Some(v4) => v4.to_string(),
+        None => net.to_string(),
+    }
 }
 
 fn proto_mask(list: &[Proto]) -> u8 {
@@ -1379,16 +1403,7 @@ fn ports_text(ports: &[PortRange]) -> String {
     if ports == [PortRange::ALL] {
         return "all ports".to_string();
     }
-    let list: Vec<String> = ports
-        .iter()
-        .map(|p| {
-            if p.lo == p.hi {
-                p.lo.to_string()
-            } else {
-                format!("{}-{}", p.lo, p.hi)
-            }
-        })
-        .collect();
+    let list: Vec<String> = ports.iter().map(PortRange::to_string).collect();
     format!("ports {}", list.join(","))
 }
 
@@ -1396,22 +1411,30 @@ fn proto_text(mask: u8) -> String {
     if mask == PROTO_ANY {
         return "any proto".to_string();
     }
-    let mut out = Vec::new();
-    for (bit, name) in [
+    proto_names(mask).join("+")
+}
+
+/// The `proto` list a policy file would use for `mask`.
+pub(crate) fn proto_names(mask: u8) -> Vec<&'static str> {
+    if mask == PROTO_ANY {
+        return vec!["any"];
+    }
+    let names = [
         (PROTO_TCP, "tcp"),
         (PROTO_UDP, "udp"),
         (PROTO_OTHER, "other"),
-    ] {
-        if mask & bit != 0 {
-            out.push(name);
-        }
-    }
-    out.join("+")
+    ];
+    names
+        .iter()
+        .filter(|(bit, _)| mask & bit != 0)
+        .map(|(_, n)| *n)
+        .collect()
 }
 
-fn access_text(mask: u32) -> String {
+/// The `access` list a policy file would use for `mask`.
+pub(crate) fn access_names(mask: u32) -> Vec<&'static str> {
     if mask == FILE_ALL {
-        return "all".to_string();
+        return vec!["all"];
     }
     let names = [
         (FILE_READ, "read"),
@@ -1428,8 +1451,7 @@ fn access_text(mask: u32) -> String {
         .iter()
         .filter(|(bit, _)| mask & bit != 0)
         .map(|(_, n)| *n)
-        .collect::<Vec<_>>()
-        .join(",")
+        .collect()
 }
 
 /// Every setting and rule of a profile as one line each, independent of rule
@@ -1477,7 +1499,7 @@ fn describe(p: &Profile) -> BTreeSet<String> {
             "files.deny {}{} [{}]{}",
             f.path,
             if f.subtree { " (subtree)" } else { "" },
-            access_text(f.deny_mask),
+            access_names(f.deny_mask).join(","),
             if f.optional { " (built-in)" } else { "" }
         ));
     }
