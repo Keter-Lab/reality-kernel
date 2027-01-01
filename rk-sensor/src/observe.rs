@@ -8,7 +8,7 @@
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rk_agentd::registry::AgentRegistry;
@@ -22,12 +22,9 @@ use crate::consumer::{PipelineStats, RecordHandler};
 use crate::decoder::{self, DecodeStats, Event, Payload, Strings};
 use crate::metrics::{AuditInfo, Metrics};
 use crate::otlp::{self, Exporter};
-use crate::policy::AuditContext;
+use crate::policy::SharedContext;
 use crate::proctable::ProcTable;
 use crate::resilience::boottime_ns;
-
-/// The active policy's audit context, republished by the engine's owner.
-pub type SharedContext = Arc<RwLock<Arc<AuditContext>>>;
 
 /// `unmapped.rk` of a record (`Null` when absent).
 pub fn rk(record: &Value) -> &Value {
@@ -192,7 +189,7 @@ impl Observer {
         };
 
         let context = self.context.read().unwrap().clone();
-        let (profile, origin) = context.describe(hdr.rule_id, hdr.cgroup_id);
+        let (profile, origin) = context.describe(hdr.policy_gen, hdr.rule_id, hdr.cgroup_id);
         if verdict != Verdict::Allow {
             self.metrics.hit(hdr.rule_id, verdict.as_str(), profile);
         }

@@ -73,7 +73,8 @@ Verdict mapping (`security_control` profile):
 
 The decision context goes in standard fields where OCSF has them:
 `policy.uid` = rule id, `policy.version` = policy generation, `policy.name`
-= profile name, `actor.process` (pid, uid, executable from enrichment),
+= profile name (looked up in the policy of that generation),
+`actor.process` (pid, uid, executable from enrichment),
 `container`/`metadata.labels` (cgroup id and path, Kubernetes pod when
 bound), `actor.session.uid` = agent session. Fields with no OCSF home
 (`rk.verdict`, `rk.cgroup_id`, `rk.enrichment`) go in `unmapped`.

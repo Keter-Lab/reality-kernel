@@ -422,6 +422,13 @@ Every enforced or audit-would-deny decision appears in the audit log with its ru
 - `audit_records_loss` (VM suite, every kernel)
 - `deny_and_audit_map_to_ocsf_dispositions` (Rust test)
 
+### audit_names
+
+An audit record names the rule and profile of the policy that made the decision, also when the policy changes before the record is written
+
+- `audit_names_rule_of_deciding_policy` (VM suite, every kernel)
+- `audit_context_names_rules_by_generation` (Rust test)
+
 ### audit_tamper
 
 Tampering with a stored audit batch is detected by verification; so are an emptied log, removed oldest segments, a change of signing key, and (given a recorded chain head) removed newest batches; startup recovery never signs records the writer did not write, and the published public key is never rewritten; rk audit tail escapes terminal control characters a governed process put in a record
