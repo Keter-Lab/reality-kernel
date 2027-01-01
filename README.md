@@ -278,6 +278,12 @@ contributors: [Discord](https://discord.gg/9cSyCpaH2C).
 Reality Kernel began as a hosted API service; that product, its SDK and its
 analysis engine are retired ([ADR-0016](docs/decisions/0016-retire-the-hosted-product.md)).
 
+### Contributors
+
+<a href="https://github.com/Keter-Lab/reality-kernel/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=Keter-Lab/reality-kernel" alt="Reality Kernel contributors" />
+</a>
+
 ## License
 
 Userspace code is dual-licensed under [Apache-2.0](LICENSE-APACHE) or
