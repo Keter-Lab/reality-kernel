@@ -143,8 +143,8 @@ rule that stopped it.
 `boundary` does reveal something: in a default-deny profile, probing alone
 cannot tell a deny rule from the default. `rk init` writes the policy file
 with mode 0644, so on a default install the agent can read the rule anyway;
-an operator who made that file private may object. Decision 3 asks about
-this.
+an operator who made that file private may object. Decision 1 in section 7
+asks about this.
 
 The file is advisory. An agent with the same uid can edit it, nothing reads
 it back, and the signed audit log stays the record. Paths come from the
@@ -173,16 +173,24 @@ criterion: `agent-denial-reasons`.
 Documentation to update with the implementation: `docs/agents.md` (what an
 agent should do on `EPERM`), `docs/policy.md` and `docs/threat-model.md`.
 
-## 7. Decisions requested
+## 7. Decisions
 
-1. Approve delivery over the `rk run` connection into a caller-named file,
-   with the control socket staying closed to governed processes.
-2. Approve holding `RunExited` for up to 500 ms when `--denials` is used, and
-   marking the file as partial when that is not enough.
-3. Approve sending `boundary`, or limit lines to `reason` and `rule_id`,
+Agreed in [#139](https://github.com/Keter-Lab/reality-kernel/issues/139#issuecomment-8275799960):
+
+- Reasons go over the `rk run` connection into a caller-named file, and the
+  control socket stays closed to governed processes.
+- Only denials are sent; allow rules, other rules and self-protection
+  decisions are left out.
+- A short grace period before `rk run` exits is acceptable if it is explicit.
+  The 500 ms limit and the partial-file marking in section 3 are this note's
+  proposal for it.
+
+Still requested:
+
+1. Approve sending `boundary`, or limit lines to `reason` and `rule_id`,
    which the operator can look up in the audit log.
-4. Approve leaving out self-protection and audit-mode decisions.
-5. Confirm that containers are a separate later phase.
+2. Approve writing nothing for audit-mode decisions (section 5).
+3. Confirm that containers are a separate later phase.
 
 No implementation exists yet. The timings in section 1 and the reload case in
 section 4 were measured on the current sensor.
