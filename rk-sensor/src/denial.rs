@@ -365,9 +365,9 @@ access = ["read"]
         let context = audit_context_of(&[(1, &policy)]);
         for (sent, ..) in all_kinds(&policy) {
             let line = serde_json::to_string(&denial(&sent, &context).unwrap()).unwrap();
-            for secret in ["192.0.2.77", "secret-tool", "deny[", "allow"] {
+            for hidden in ["192.0.2.77", "secret-tool", "deny[", "allow"] {
                 let line = line.replace("not_allowed", "");
-                assert!(!line.contains(secret), "{secret} in {line}");
+                assert!(!line.contains(hidden), "{hidden} in {line}");
             }
         }
     }
