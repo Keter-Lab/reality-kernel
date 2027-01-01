@@ -25,7 +25,7 @@ use rk_ebpf_common::rk_counter;
 use rk_sensor::consumer::RecordHandler as _;
 use rk_sensor::loader::{self, Object};
 use rk_sensor::metrics::{self, Metrics, Snapshot, SnapshotFn};
-use rk_sensor::observe::{KernelLosses, Observer, SharedContext};
+use rk_sensor::observe::{KernelLosses, Observer};
 use rk_sensor::policy::{self, PolicyEngine};
 use rk_sensor::resilience::{self, Heartbeat};
 use rk_sensor::{consumer, otlp, pins, selftest};
@@ -280,18 +280,12 @@ struct SensorPolicyHandler {
     lsm_active: bool,
     k8s_root: Option<String>,
     pipeline: Arc<consumer::PipelineStats>,
-    /// Rule and binding names for the audit log, republished on every change.
-    audit_ctx: SharedContext,
     metrics: Arc<Metrics>,
     audit_dir: Option<String>,
     metrics_addr: Option<String>,
 }
 
 impl SensorPolicyHandler {
-    fn publish(&self) {
-        *self.audit_ctx.write().unwrap() = Arc::new(self.engine.audit_context());
-    }
-
     /// Kernel decision counters by hook and verdict (Phase 9 §3.4).
     fn decision_counters(&self, out: &mut BTreeMap<String, u64>) {
         let Some(map) = self.ebpf.map("rk_counters") else {
@@ -316,7 +310,7 @@ impl SensorPolicyHandler {
 impl PolicyHandler for SensorPolicyHandler {
     fn apply(&mut self, text: &str) -> Result<ApplyReportData> {
         let rep = self.engine.apply_text(&mut self.ebpf, text)?;
-        self.publish();
+        self.engine.publish_audit_context();
         Ok(to_report_data(&rep))
     }
 
@@ -341,19 +335,19 @@ impl PolicyHandler for SensorPolicyHandler {
 
     fn rollback(&mut self) -> Result<ApplyReportData> {
         let rep = self.engine.rollback(&mut self.ebpf)?;
-        self.publish();
+        self.engine.publish_audit_context();
         Ok(to_report_data(&rep))
     }
 
     fn bind_dynamic(&mut self, cgroup: &str, profile: &str) -> Result<u64> {
         let id = self.engine.bind_dynamic(&mut self.ebpf, cgroup, profile)?;
-        self.publish();
+        self.engine.publish_audit_context();
         Ok(id)
     }
 
     fn unbind_dynamic(&mut self, cgroup_id: u64) -> Result<()> {
         self.engine.unbind_dynamic(&mut self.ebpf, cgroup_id)?;
-        self.publish();
+        self.engine.publish_audit_context();
         Ok(())
     }
 
@@ -453,7 +447,7 @@ impl PolicyHandler for SensorPolicyHandler {
         let id = self
             .engine
             .bind_container(&mut self.ebpf, cgroup, profile)?;
-        self.publish();
+        self.engine.publish_audit_context();
         Ok(id)
     }
 
@@ -744,8 +738,6 @@ fn run_daemon(opts: &RunOpts) -> Result<()> {
         // never gates enforcement: a log that cannot be opened is reported
         // (rk status, metrics) and the sensor carries on.
         let metrics = Arc::new(Metrics::default());
-        let audit_ctx: SharedContext =
-            Arc::new(std::sync::RwLock::new(Arc::new(engine.audit_context())));
         let audit_dir = on_or_off(opts.audit_dir.as_deref(), rk_audit::DEFAULT_DIR);
         // Opt-in, unlike audit_dir/metrics_addr: absent or "off" means no
         // PQC key (phase 17 §4.4), not "on at a default path".
@@ -817,7 +809,7 @@ fn run_daemon(opts: &RunOpts) -> Result<()> {
         let pipeline_stats = Arc::new(consumer::PipelineStats::default());
         let mut observer = Observer::new(
             Some(registry.clone()),
-            audit_ctx.clone(),
+            engine.shared_audit_context(),
             writer,
             opts.audit_allow,
             metrics.clone(),
@@ -864,7 +856,6 @@ fn run_daemon(opts: &RunOpts) -> Result<()> {
             lsm_active,
             k8s_root: k8s_root.clone(),
             pipeline: consumer.stats(),
-            audit_ctx,
             metrics: metrics.clone(),
             audit_dir,
             metrics_addr: metrics_addr.clone(),

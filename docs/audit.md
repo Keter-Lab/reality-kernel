@@ -250,10 +250,10 @@ the kernel's boot-time stamp), `device.hostname` and `severity_id`.
 
 | Field | Source |
 |---|---|
-| `policy.uid` | rule id; `0` when the profile default decided, `4294967295` when only a stale heartbeat denied |
+| `policy.uid` | rule id within policy generation `policy.version`, because every apply numbers the rules anew; `0` when the profile default decided, `4294967295` when only a stale heartbeat denied |
 | `policy.version` | policy generation that made the decision |
 | `policy.name` | profile: the rule's profile, else the cgroup's bound profile |
-| `policy.desc` | where the rule is in the policy text |
+| `policy.desc` | where the rule is in the text of the policy that decided; absent when no rule decided, or when the sensor no longer knows that policy |
 | `actor.process.pid` / `tid` | kernel tgid / pid |
 | `actor.process.user.uid` | kernel uid |
 | `actor.process.file.path`, `name` | process table (see `unmapped.rk.enrichment`) |

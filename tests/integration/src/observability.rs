@@ -13,7 +13,8 @@ use std::net::TcpStream;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -549,7 +550,98 @@ pub fn run_suite(args: &[String], checks: &mut Vec<TestCheck>) {
     drop(daemon);
     let _ = Command::new(&sensor).arg("--uninstall").status();
 
+    run_test(checks, "audit_names_rule_of_deciding_policy", || {
+        audit_names_rule_of_deciding_policy(&sensor, &rk, lsm)
+    });
+    let _ = Command::new(&sensor).arg("--uninstall").status();
+
     run_test(checks, "audit_records_loss", || audit_records_loss(lsm));
+}
+
+/// Decisions are written to the log up to a ring poll after they were made,
+/// so around a policy change the newest policy is not always the one that
+/// decided. Adding a profile moves every rule id; each record must still name
+/// the rule and profile of its own policy.
+fn audit_names_rule_of_deciding_policy(sensor: &Path, rk: &Path, lsm: bool) -> Result<String> {
+    const CHANGES: usize = 3;
+    let _ = fs::remove_dir_all(AUDIT_DIR);
+    let base = policy_text(lsm);
+    let raw = if lsm {
+        ""
+    } else {
+        "network.deny_raw_sockets = false\n"
+    };
+    // Sorts first, so its rules take the lowest ids.
+    let added = format!("[profiles.aa-added]\nmode = \"enforce\"\n{raw}{base}");
+    let policies = [format!("{DIR}/added.toml"), format!("{DIR}/base.toml")];
+    fs::write(&policies[0], added)?;
+    fs::write(&policies[1], &base)?;
+    let mut daemon = Daemon::start(sensor)?;
+
+    // Denied connects 2 ms apart, in bursts of about a second, until every
+    // change is through: emulated kernels apply slowly.
+    workload(ENFORCE, "udp_connect", &[DENY_TARGET, "eperm"])?;
+    let changed = Arc::new(AtomicBool::new(false));
+    let traffic = thread::spawn({
+        let changed = changed.clone();
+        move || -> Result<()> {
+            while !changed.load(Ordering::Relaxed) {
+                workload(
+                    ENFORCE,
+                    "paced_workload",
+                    &["udp_connect", DENY_TARGET, "500", "2000"],
+                )?;
+            }
+            Ok(())
+        }
+    });
+    let applied = policies
+        .iter()
+        .cycle()
+        .take(CHANGES)
+        .try_for_each(|policy| {
+            thread::sleep(Duration::from_millis(1100));
+            let (code, out) = rk_cli(rk, &["policy", "apply", policy])?;
+            ensure!(code == 0, "rk policy apply {policy}: {out}");
+            Ok(())
+        });
+    thread::sleep(Duration::from_millis(300));
+    changed.store(true, Ordering::Relaxed);
+    traffic
+        .join()
+        .map_err(|_| anyhow::anyhow!("workload thread panicked"))??;
+    applied?;
+    daemon.stop()?;
+
+    let all = records(AUDIT_DIR)?;
+    let id = fs::metadata(ENFORCE)?.ino();
+    let denies = select(&all.iter().collect::<Vec<_>>(), id, 4001, "deny");
+    let generations: std::collections::BTreeSet<&str> = denies
+        .iter()
+        .filter_map(|r| r["policy"]["version"].as_str())
+        .collect();
+    ensure!(
+        generations.len() == CHANGES + 1,
+        "denies under generations {generations:?}, expected {}",
+        CHANGES + 1
+    );
+    let wrong: Vec<String> = denies
+        .iter()
+        .map(|r| &r["policy"])
+        .filter(|p| p["name"] != "obs-enforce" || p["desc"] != "network.deny[0] 10.99.0.1/32")
+        .map(Value::to_string)
+        .collect();
+    ensure!(
+        wrong.is_empty(),
+        "{} of {} denies name another rule, for example {}",
+        wrong.len(),
+        denies.len(),
+        wrong[0]
+    );
+    Ok(format!(
+        "{} denies across {CHANGES} policy changes all name the rule that decided",
+        denies.len()
+    ))
 }
 
 /// With every emission failing, decisions still happen and are counted by
@@ -595,7 +687,7 @@ fn audit_records_loss(lsm: bool) -> Result<String> {
     let stats = Arc::new(PipelineStats::default());
     let observer = Observer::new(
         None,
-        Arc::new(RwLock::new(Arc::new(engine.audit_context()))),
+        engine.shared_audit_context(),
         Some(writer),
         false,
         Arc::new(rk_sensor::metrics::Metrics::default()),

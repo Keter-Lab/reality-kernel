@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -597,6 +598,9 @@ pub struct PolicyEngine {
     /// [`RETIRED_MAX`]; cgroup ids are not reused.
     retired: VecDeque<(u64, String)>,
     policy: Option<Policy>,
+    /// Rule names of the newest [`NAMED_GENERATIONS`] policies.
+    rule_names: BTreeMap<u64, Arc<RuleNames>>,
+    audit: SharedContext,
     /// Text of the active and the previous policy, for `rk policy rollback`.
     text: Option<String>,
     previous_text: Option<String>,
@@ -732,21 +736,39 @@ fn check_capacity(
     Ok(())
 }
 
-/// Snapshot of the active policy for naming decisions in the audit log.
+/// What one policy's rule ids stand for: rule id -> (profile name, where the
+/// rule is in the policy text).
+type RuleNames = BTreeMap<u32, (String, String)>;
+
+/// How many policies [`AuditContext`] can name rules of: the live one and the
+/// one before it. Applies are at least [`SLOT_GRACE`] apart, far longer than
+/// an event waits in the ring buffer.
+const NAMED_GENERATIONS: usize = 2;
+
+/// The audit context the observer reads, republished by the engine.
+pub type SharedContext = Arc<RwLock<Arc<AuditContext>>>;
+
+/// Names for the decisions in the audit log.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct AuditContext {
-    pub generation: u64,
-    /// rule id -> (profile name, where the rule is in the policy text)
-    pub rules: BTreeMap<u32, (String, String)>,
+    /// Policy generation -> names of its rules. Every apply numbers the rules
+    /// anew, so a rule id means nothing without its generation.
+    rules: BTreeMap<u64, Arc<RuleNames>>,
     /// cgroup id -> bound profile name
-    pub cgroups: BTreeMap<u64, String>,
+    cgroups: BTreeMap<u64, String>,
 }
 
 impl AuditContext {
-    /// Profile and rule origin for a decision. The rule names its profile;
-    /// a default decision (rule 0) is named by the cgroup's binding.
-    pub fn describe(&self, rule_id: u32, cgroup_id: u64) -> (Option<&str>, Option<&str>) {
-        match self.rules.get(&rule_id) {
+    /// Profile and rule origin for a decision of policy `generation`. The
+    /// rule names its profile; a default decision (rule 0), or one of a
+    /// generation too old to be known, is named by the cgroup's binding.
+    pub fn describe(
+        &self,
+        generation: u64,
+        rule_id: u32,
+        cgroup_id: u64,
+    ) -> (Option<&str>, Option<&str>) {
+        match self.rules.get(&generation).and_then(|r| r.get(&rule_id)) {
             Some((profile, origin)) => (Some(profile.as_str()), Some(origin.as_str())),
             None => (self.cgroups.get(&cgroup_id).map(String::as_str), None),
         }
@@ -799,6 +821,8 @@ impl PolicyEngine {
             adopted: BTreeMap::new(),
             retired: VecDeque::new(),
             policy: None,
+            rule_names: BTreeMap::new(),
+            audit: SharedContext::default(),
             text: None,
             previous_text: None,
             lsm_active: true,
@@ -895,6 +919,10 @@ impl PolicyEngine {
         // binding is written.
         self.bindings = BTreeMap::new();
         self.text = None;
+        // The old pin set's ring still holds decisions of this generation.
+        if let Ok(policy) = net::parse(&text, &mut self.ids.clone()) {
+            self.name_rules(self.generation, &policy);
+        }
         self.apply_text(ebpf, &text)?;
         self.previous_text = state.previous_text;
         self.persist();
@@ -927,6 +955,9 @@ impl PolicyEngine {
             .as_deref()
             .and_then(|path| load_state(path, &self.epoch));
         let used = state.is_some();
+        // The saved text is of this generation, which the kernel can be ahead
+        // of if the last sensor died right after a flip.
+        let saved_generation = state.as_ref().map_or(0, |s| s.generation);
         match state {
             Some(s) => {
                 self.ids = s.ids;
@@ -977,6 +1008,7 @@ impl PolicyEngine {
             let mut ids = self.ids.clone();
             if let Ok(policy) = net::parse(&text, &mut ids) {
                 self.ids = ids;
+                self.name_rules(saved_generation, &policy);
                 self.policy = Some(policy);
             }
         }
@@ -1022,20 +1054,41 @@ impl PolicyEngine {
         self.policy.as_ref()
     }
 
+    /// Remembers what the rule ids of `policy` stand for under `generation`.
+    fn name_rules(&mut self, generation: u64, policy: &Policy) {
+        let names = policy
+            .origins
+            .iter()
+            .map(|o| (o.id, (o.profile.clone(), o.origin.clone())))
+            .collect();
+        self.rule_names.insert(generation, Arc::new(names));
+        while self.rule_names.len() > NAMED_GENERATIONS {
+            self.rule_names.pop_first();
+        }
+    }
+
+    /// The context the observer reads; it follows every later
+    /// [`Self::publish_audit_context`].
+    pub fn shared_audit_context(&self) -> SharedContext {
+        self.publish_audit_context();
+        self.audit.clone()
+    }
+
+    /// Publishes the current rule and binding names to the observer.
+    pub fn publish_audit_context(&self) {
+        *self.audit.write().unwrap() = Arc::new(self.audit_context());
+    }
+
     /// What the audit log needs to name a decision's rule and profile
     /// (docs/design/phase-9.md §3.2): rule origins and cgroup bindings.
-    pub fn audit_context(&self) -> AuditContext {
+    fn audit_context(&self) -> AuditContext {
         let mut ctx = AuditContext {
-            generation: self.generation,
-            ..AuditContext::default()
+            rules: self.rule_names.clone(),
+            cgroups: BTreeMap::new(),
         };
         let Some(policy) = &self.policy else {
             return ctx;
         };
-        for o in &policy.origins {
-            ctx.rules
-                .insert(o.id, (o.profile.clone(), o.origin.clone()));
-        }
         // First, so a current binding of the same id wins.
         for (cgroup, profile) in &self.retired {
             ctx.cgroups.insert(*cgroup, profile.clone());
@@ -1096,6 +1149,11 @@ impl PolicyEngine {
         let slot = self.active_slot ^ 1;
         self.clear_slot(ebpf, slot)?;
         self.write_slot(ebpf, slot, &compiled, &exec, &files)?;
+
+        // Before the flip: the first decisions of the new policy can reach the
+        // observer while this apply is still writing bindings and its state.
+        self.name_rules(generation, &policy);
+        self.publish_audit_context();
 
         // Commit point.
         let map = ebpf.map_mut(MAP_ACTIVE).context("rk_active_slot missing")?;
@@ -1870,13 +1928,52 @@ mod tests {
             .insert(5, ("rk.slice/agent-5".into(), "agent".into()));
         engine.retire(4, "agent".into());
         let ctx = engine.audit_context();
-        assert_eq!(ctx.describe(0, 4).0, Some("agent"));
-        assert_eq!(ctx.describe(0, 5).0, Some("agent"));
+        assert_eq!(ctx.describe(0, 0, 4).0, Some("agent"));
+        assert_eq!(ctx.describe(0, 0, 5).0, Some("agent"));
         for i in 0..(RETIRED_MAX as u64 + 10) {
             engine.retire(100 + i, "other".into());
         }
         assert_eq!(engine.retired.len(), RETIRED_MAX);
-        assert_eq!(engine.audit_context().describe(0, 4).0, None);
+        assert_eq!(engine.audit_context().describe(0, 0, 4).0, None);
+    }
+
+    /// Every apply numbers the rules anew, and events are described after the
+    /// fact: a decision is named by the policy that made it, never by another
+    /// one in which the same rule id means something else.
+    #[test]
+    fn audit_context_names_rules_by_generation() {
+        let parse = |text: &str| net::parse(text, &mut ProfileIds::default()).unwrap();
+        let agent = "[profiles.agent]\nmode = \"enforce\"\n\
+                     [[profiles.agent.network.deny]]\ncidr = \"10.99.0.0/16\"\n";
+        let before = parse(agent);
+        let after = parse(&format!("[profiles.admin]\nmode = \"enforce\"\n{agent}"));
+        let deny = before
+            .origins
+            .iter()
+            .find(|o| o.origin.ends_with("10.99.0.0/16"))
+            .unwrap()
+            .id;
+        let named = Some("network.deny[0] 10.99.0.0/16");
+
+        let mut engine = PolicyEngine::new(PathBuf::from("/nonexistent"));
+        engine
+            .dynamic
+            .insert(5, ("rk.slice/agent-5".into(), "agent".into()));
+        engine.name_rules(1, &before);
+        engine.name_rules(2, &after);
+        engine.policy = Some(after);
+        let ctx = engine.audit_context();
+        assert_eq!(ctx.describe(1, deny, 5), (Some("agent"), named));
+        // The id now belongs to the added profile.
+        assert_eq!(ctx.describe(2, deny, 5).0, Some("admin"));
+
+        // A generation that is no longer, or not yet, known names no rule.
+        engine.name_rules(3, &before);
+        let ctx = engine.audit_context();
+        assert_eq!(ctx.describe(3, deny, 5), (Some("agent"), named));
+        for generation in [1, 4] {
+            assert_eq!(ctx.describe(generation, deny, 5), (Some("agent"), None));
+        }
     }
 
     /// Phase 8 §3.3: what `persist` writes, `load_state` reads back for the

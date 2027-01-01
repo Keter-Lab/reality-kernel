@@ -60,6 +60,12 @@ and container image. The format follows
   commonly just doesn't mount `securityfs`, rather than reading as if the
   kernel lacks BPF-LSM support (a real WSL2 kernel checked while writing this
   has `CONFIG_BPF_LSM=y` and `bpf` in its own default LSM list).
+- Audit records name the rule and profile of the policy that made the
+  decision. Every apply numbers the rules anew, and decisions made just
+  before a policy change took effect were named from the new policy:
+  `policy.desc`, and `policy.name` when a profile was added or removed, could
+  be those of another rule. `policy.uid` and `policy.version` were right.
+  (docs/audit.md)
 
 ### Security
 
