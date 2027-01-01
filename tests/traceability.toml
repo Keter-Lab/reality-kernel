@@ -183,6 +183,13 @@ tests = ["vm:policy_apply_atomic", "vm:policy_rollback_one_command", "vm:policy_
 
 [[criterion]]
 phase = "5"
+id = "status-policy"
+text = "rk status --policy reports what each active profile allows and denies"
+tests = ["vm:status_policy_reports_active_profiles", "unit:summary_uses_the_policy_file_vocabulary",
+         "unit:status_with_an_oversized_policy_is_an_error_not_a_closed_connection"]
+
+[[criterion]]
+phase = "5"
 id = "agent-unprivileged"
 text = "Agents run unprivileged and can't leave their cgroup"
 tests = ["vm:agent_runs_unprivileged", "vm:agent_cannot_leave_cgroup", "unit:clone_flags_match_uapi"]

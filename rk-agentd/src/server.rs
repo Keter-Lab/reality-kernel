@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use rk_policy::net::{Profile, K8S_PROFILE_ANNOTATION, K8S_SESSION_ANNOTATION};
+use rk_policy::summary::ProfileSummary;
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -23,8 +24,8 @@ use crate::auth::{
 use crate::cgroup::{create_agent_cgroup, kill_cgroup, open_cgroup_dir, unbind_and_remove_cgroup};
 use crate::launcher::{pidfd_open, signal_process, spawn_in_cgroup};
 use crate::protocol::{
-    recv_request, send_response, ApplyReportData, CapabilityStatus, DryRunData, Request, Response,
-    MAX_MESSAGE_SIZE,
+    recv_request, send_response, send_status, ApplyReportData, CapabilityStatus, DryRunData,
+    Request, Response, MAX_MESSAGE_SIZE,
 };
 use crate::registry::{ActiveAgent, AgentRegistry, RuntimeTimeoutEvent};
 /// What the blocking receive stage hands back: the connection (moved through the
@@ -628,7 +629,7 @@ async fn handle_connection(
                 ),
             }
         }
-        Request::Status => {
+        req @ (Request::Status | Request::StatusWithPolicy) => {
             if let Err(e) = check_policy_admin(&cred) {
                 return send_response(
                     client.as_raw_fd(),
@@ -645,7 +646,16 @@ async fn handle_connection(
                 handler_lock.capabilities(),
             );
             status.counters = handler_lock.counters();
-            send_response(client.as_raw_fd(), &Response::StatusSuccess { status })
+            if req == Request::StatusWithPolicy {
+                status.profiles = Some(
+                    status
+                        .active_profiles
+                        .iter()
+                        .map(|name| Ok(ProfileSummary::from(&handler_lock.get_profile(name)?)))
+                        .collect::<Result<_>>()?,
+                );
+            }
+            send_status(client.as_raw_fd(), status)
         }
         Request::Signal { agent_id, signal } => {
             if let Some(agent) = registry.get(&agent_id) {

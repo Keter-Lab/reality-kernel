@@ -117,7 +117,7 @@ The binary is renamed `rkctl` → `rk`:
 | `rk policy apply FILE [--dry-run]` | atomic apply |
 | `rk policy diff FILE` | changes against the active policy |
 | `rk policy rollback` | re-apply the previous policy |
-| `rk status [--json]` | daemon health, generation, agents with their profile, session and privilege checks, and kernel capabilities |
+| `rk status [--policy] [--json]` | daemon health, generation, agents with their profile, session and privilege checks, and kernel capabilities; with `--policy`, also what each active profile allows and denies |
 | `rk doctor` | the existing preflight checks (formerly `rkctl preflight`) |
 
 ## 7. Tests (each acceptance criterion maps to a named test)

@@ -225,6 +225,14 @@ Policy apply is atomic and reversible with one command; dry-run and diff work
 - `policy_dry_run_changes_nothing` (VM suite, every kernel)
 - `policy_diff_reports_changes` (VM suite, every kernel)
 
+### status-policy
+
+rk status --policy reports what each active profile allows and denies
+
+- `status_policy_reports_active_profiles` (VM suite, every kernel)
+- `summary_uses_the_policy_file_vocabulary` (Rust test)
+- `status_with_an_oversized_policy_is_an_error_not_a_closed_connection` (Rust test)
+
 ### agent-unprivileged
 
 Agents run unprivileged and can't leave their cgroup
