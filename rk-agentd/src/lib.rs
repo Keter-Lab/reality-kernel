@@ -7,6 +7,7 @@
 pub mod auth;
 pub mod cgroup;
 pub mod client;
+pub mod denials;
 pub mod launcher;
 pub mod protocol;
 pub mod registry;

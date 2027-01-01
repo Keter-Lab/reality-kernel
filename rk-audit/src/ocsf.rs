@@ -232,7 +232,7 @@ fn severity(verdict: Verdict, a: &Activity<'_>) -> (u8, &'static str) {
 }
 
 /// Short name and OCSF activity name of an `enum rk_tun_op` value.
-fn tun_op(op: u32) -> (&'static str, &'static str) {
+pub fn tun_op(op: u32) -> (&'static str, &'static str) {
     match op {
         1 => ("create", "TUN/TAP Create"),
         2 => ("attach", "TUN/TAP Attach"),
@@ -241,7 +241,7 @@ fn tun_op(op: u32) -> (&'static str, &'static str) {
     }
 }
 
-fn file_access_names(access: u32) -> Vec<&'static str> {
+pub fn file_access_names(access: u32) -> Vec<&'static str> {
     const NAMES: [(u32, &str); 9] = [
         (1, "read"),
         (2, "write"),

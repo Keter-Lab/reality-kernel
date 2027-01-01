@@ -736,9 +736,17 @@ fn check_capacity(
     Ok(())
 }
 
-/// What one policy's rule ids stand for: rule id -> (profile name, where the
-/// rule is in the policy text).
-type RuleNames = BTreeMap<u32, (String, String)>;
+/// What a rule id of one policy stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleName {
+    pub profile: String,
+    /// Where the rule is in the policy text.
+    pub origin: String,
+    /// The CIDR or path of a deny rule; `None` for an allow rule.
+    pub denies: Option<String>,
+}
+
+type RuleNames = BTreeMap<u32, RuleName>;
 
 /// How many policies [`AuditContext`] can name rules of: the live one and the
 /// one before it. Applies are at least [`SLOT_GRACE`] apart, far longer than
@@ -759,6 +767,11 @@ pub struct AuditContext {
 }
 
 impl AuditContext {
+    /// A rule of policy `generation`, unless that policy is too old.
+    pub fn rule(&self, generation: u64, rule_id: u32) -> Option<&RuleName> {
+        self.rules.get(&generation)?.get(&rule_id)
+    }
+
     /// Profile and rule origin for a decision of policy `generation`. The
     /// rule names its profile; a default decision (rule 0), or one of a
     /// generation too old to be known, is named by the cgroup's binding.
@@ -768,8 +781,8 @@ impl AuditContext {
         rule_id: u32,
         cgroup_id: u64,
     ) -> (Option<&str>, Option<&str>) {
-        match self.rules.get(&generation).and_then(|r| r.get(&rule_id)) {
-            Some((profile, origin)) => (Some(profile.as_str()), Some(origin.as_str())),
+        match self.rule(generation, rule_id) {
+            Some(rule) => (Some(rule.profile.as_str()), Some(rule.origin.as_str())),
             None => (self.cgroups.get(&cgroup_id).map(String::as_str), None),
         }
     }
@@ -1056,10 +1069,18 @@ impl PolicyEngine {
 
     /// Remembers what the rule ids of `policy` stand for under `generation`.
     fn name_rules(&mut self, generation: u64, policy: &Policy) {
+        let mut denied = policy.denied();
         let names = policy
             .origins
             .iter()
-            .map(|o| (o.id, (o.profile.clone(), o.origin.clone())))
+            .map(|o| {
+                let name = RuleName {
+                    profile: o.profile.clone(),
+                    origin: o.origin.clone(),
+                    denies: denied.remove(&o.id),
+                };
+                (o.id, name)
+            })
             .collect();
         self.rule_names.insert(generation, Arc::new(names));
         while self.rule_names.len() > NAMED_GENERATIONS {
@@ -1877,8 +1898,17 @@ fn trie_value(entry: &Entry) -> rk_net_rule {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// What the observer knows after these policies were applied in order.
+    pub(crate) fn audit_context_of(policies: &[(u64, &Policy)]) -> AuditContext {
+        let mut engine = PolicyEngine::new(PathBuf::from("/nonexistent"));
+        for (generation, policy) in policies {
+            engine.name_rules(*generation, policy);
+        }
+        engine.audit_context()
+    }
     use rk_policy::net::CompiledRange;
 
     #[test]

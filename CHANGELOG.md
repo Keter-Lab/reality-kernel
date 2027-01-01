@@ -35,6 +35,14 @@ and container image. The format follows
   verified the same way the log itself is, not trusted on its own.
   (docs/audit.md)
 
+- `rk run --denials FILE` tells a governed run why an action was denied. A
+  denial is only an `EPERM` to the process; the file gets one JSON line for
+  each, with the action, its target and a reason (a deny rule and its range
+  or path, not on an allowlist, a raw socket, ...), and the agent finds it
+  through `RK_DENIALS`. `rk run` exits only once the last denial is written,
+  and says so in the last line. Off by default; without it nothing changes.
+  (docs/agents.md, docs/design/denial-reasons.md)
+
 ### Fixed
 
 - rk-sensor exits with an error, so systemd or Kubernetes restarts it, when

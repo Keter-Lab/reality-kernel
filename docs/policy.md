@@ -270,6 +270,12 @@ ConfigMap updates). Every route uses the same atomic apply.
 
 An apply that would remove a profile used by a running agent is refused.
 
+`rk run --denials FILE` tells a run which of its actions an `enforce` profile
+denied, and why ([agents.md](agents.md#when-an-action-is-denied)). It shows
+the range or path of the deny rule that matched, so the agent and its user
+learn that much of the policy. It never shows an allow rule or the position
+of a rule.
+
 ## Errors
 
 Every error names its location, for example

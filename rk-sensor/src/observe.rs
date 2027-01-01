@@ -20,6 +20,7 @@ use tracing::{error, info, warn};
 
 use crate::consumer::{PipelineStats, RecordHandler};
 use crate::decoder::{self, DecodeStats, Event, Payload, Strings};
+use crate::denial;
 use crate::metrics::{AuditInfo, Metrics};
 use crate::otlp::{self, Exporter};
 use crate::policy::SharedContext;
@@ -192,6 +193,19 @@ impl Observer {
         let (profile, origin) = context.describe(hdr.policy_gen, hdr.rule_id, hdr.cgroup_id);
         if verdict != Verdict::Allow {
             self.metrics.hit(hdr.rule_id, verdict.as_str(), profile);
+        }
+        // Before the audit record: a run is waiting, and writing can be slow.
+        if verdict == Verdict::Deny {
+            let queue = self
+                .registry
+                .as_ref()
+                .and_then(|r| r.denial_queue(hdr.cgroup_id));
+            if let Some(queue) = queue {
+                let profile = profile.unwrap_or(&queue.profile);
+                if let Some(d) = denial::from_event(event, &context, profile, wall_ms(hdr.ts_ns)) {
+                    queue.push(d);
+                }
+            }
         }
         let session = self
             .registry

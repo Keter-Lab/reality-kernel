@@ -100,6 +100,13 @@ pub fn create_new(path: &Path, contents: &[u8], mode: libc::c_uint) -> io::Resul
     Ok(())
 }
 
+/// Creates an empty `path` and returns it open for writing, under the same
+/// rule as [`create_new`]: fails if anything is there, a link included.
+pub fn create_open(path: &Path, mode: libc::c_uint) -> io::Result<File> {
+    let (dir, name) = open_parent(path)?;
+    create_at(&dir, &name, mode)
+}
+
 /// Writes `contents` to `path`, replacing a regular file there atomically.
 /// Refuses when `path` is a symbolic link or not a regular file. The new
 /// file is staged under a fresh name next to `path` and renamed over it, so

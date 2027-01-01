@@ -202,6 +202,20 @@ tests = ["vm:socket_rejects_unauthorised_apply", "vm:run_rejects_non_launchable_
 
 [[criterion]]
 phase = "5"
+id = "agent-denial-reasons"
+text = "With rk run --denials, a run learns the reason for each of its own denials before rk run exits, and nothing else about the policy; what is missing from the file is marked, and a slow reader never holds up the agent's end"
+tests = ["vm:run_denials_reports_each_kind", "vm:run_denials_readable_by_agent", "vm:run_denials_explain_refused_launch",
+         "vm:run_denials_delivered_before_exit", "vm:run_denials_only_own_run", "vm:run_denials_silent_in_audit_mode",
+         "vm:run_denials_flood_is_bounded", "vm:run_denials_partial_file_is_marked",
+         "unit:denial_reason_for_every_kind", "unit:denial_omits_policy_details", "unit:denial_of_old_generation_has_no_boundary",
+         "unit:run_protocol_compatible_without_denials", "unit:denials_file_never_follows_a_link",
+         "unit:denials_file_has_one_json_object_per_line", "unit:denials_path_reaches_only_an_agent_that_can_read_it",
+         "unit:denial_queue_is_bounded_and_counts_what_it_drops", "unit:the_end_of_a_run_waits_for_its_last_denial",
+         "unit:a_client_that_does_not_read_cannot_hold_up_the_run", "unit:a_failed_launch_reports_only_a_denial",
+         "unit:a_ticket_needs_a_read_that_started_after_it"]
+
+[[criterion]]
+phase = "5"
 id = "agent-lifecycle-session"
 text = "Agent exit removes binding and cgroup; events carry the session id"
 tests = ["vm:agent_exit_removes_binding_and_cgroup", "vm:agent_session_id_in_events"]

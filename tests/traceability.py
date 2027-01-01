@@ -33,6 +33,7 @@ import tomllib
 
 KINDS = ("vm", "k8s", "pkg", "unit", "go", "py", "ci")
 VM_SOURCES = ("tests/integration/src/main.rs", "tests/integration/src/agent.rs",
+              "tests/integration/src/agent/denials.rs",
               "tests/integration/src/conformance.rs",
               "tests/integration/src/observability.rs",
               "tests/integration/src/resilience.rs",

@@ -22,6 +22,7 @@ use crate::auth::{
     PeerCred,
 };
 use crate::cgroup::{create_agent_cgroup, kill_cgroup, open_cgroup_dir, unbind_and_remove_cgroup};
+use crate::denials::DenialSender;
 use crate::launcher::{pidfd_open, signal_process, spawn_in_cgroup};
 use crate::protocol::{
     recv_request, send_response, send_status, ApplyReportData, CapabilityStatus, DryRunData,
@@ -533,6 +534,7 @@ async fn handle_connection(
             cwd,
             cmd,
             env,
+            denials,
         } => {
             let run_ctx = RunContext {
                 client,
@@ -543,6 +545,7 @@ async fn handle_connection(
                 cwd,
                 cmd,
                 env,
+                denials,
                 passed_fds: fds,
             };
             handle_run(run_ctx, handler, registry, config).await
@@ -781,6 +784,7 @@ struct RunContext {
     cwd: Option<String>,
     cmd: Vec<String>,
     env: Vec<(String, String)>,
+    denials: bool,
     passed_fds: Vec<OwnedFd>,
 }
 
@@ -878,6 +882,11 @@ async fn handle_run(
         )
     };
 
+    // From here on the launch itself can be denied (the first exec).
+    let mut denials = ctx
+        .denials
+        .then(|| DenialSender::watch(registry.clone(), cgroup_id, &ctx.profile_name));
+
     // 4. Extract stdio file descriptors if passed
     let stdio_fds = if ctx.passed_fds.len() >= 3 {
         Some([
@@ -929,6 +938,14 @@ async fn handle_run(
                 })
             {
                 error!(cgroup_id, error = %cleanup_error, "agent cgroup cleanup failed; retaining directory");
+            }
+            drop(handler_lock);
+            // The reason is known only once the sensor has handled the event.
+            if let Some(denials) = denials {
+                let client = ctx.client.try_clone().context("duplicate client socket")?;
+                tokio::task::spawn_blocking(move || denials.finish_refused(client.as_raw_fd()))
+                    .await
+                    .context("denial sender panicked")?;
             }
             let resp = Response::Error {
                 message: format!("failed to spawn agent: {e:#}"),
@@ -1002,6 +1019,7 @@ async fn handle_run(
         agent_id: agent_id.clone(),
         pid: pid as u32,
         cgroup_id,
+        denials: denials.is_some(),
     };
     send_response(ctx.client.as_raw_fd(), &resp)?;
 
@@ -1022,6 +1040,9 @@ async fn handle_run(
 
         // Loop waitpid while checking for incoming client signals
         loop {
+            if let Some(denials) = &mut denials {
+                denials.send_queued(client_fd);
+            }
             // Check whether the agent has exceeded its maximum runtime.
             if !timed_out && max_runtime.is_some_and(|limit| runtime_started.elapsed() >= limit) {
                 timed_out = true;
@@ -1101,8 +1122,13 @@ async fn handle_run(
                 lock.unbind_dynamic(cgroup_id)
             })
         });
-        if let Err(cleanup_error) = cleanup_result {
+        if let Err(cleanup_error) = &cleanup_result {
             error!(pid, cgroup_id, error = %cleanup_error, "agent cgroup cleanup failed; retaining directory");
+        }
+
+        // c. Hold the exit back until the run's last denials are delivered.
+        if let Some(denials) = denials {
+            denials.finish(client_fd, cleanup_result.is_ok());
         }
 
         // d. Send exit notification to client

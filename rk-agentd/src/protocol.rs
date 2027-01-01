@@ -8,6 +8,8 @@ use anyhow::{anyhow, Context, Result};
 use rk_policy::summary::ProfileSummary;
 use serde::{Deserialize, Serialize};
 
+use crate::denials::DenialLine;
+
 /// Default Unix domain socket path for communication with `rk-sensor`.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/rk/agentd.sock";
 
@@ -25,6 +27,9 @@ pub enum Request {
         cwd: Option<String>,
         cmd: Vec<String>,
         env: Vec<(String, String)>,
+        /// Send the run's denials as [`Response::Denial`].
+        #[serde(default)]
+        denials: bool,
     },
     /// Apply policy text atomically, or perform dry-run validation.
     Apply { policy_text: String, dry_run: bool },
@@ -64,7 +69,14 @@ pub enum Response {
         agent_id: String,
         pid: u32,
         cgroup_id: u64,
+        /// Denials were asked for and will be sent. Absent from a daemon that
+        /// does not know the field.
+        #[serde(default)]
+        denials: bool,
     },
+    /// One line for the denials file of a run that asked for it: any number
+    /// before `RunExited`, or before the `Error` of a launch the policy denied.
+    Denial { line: DenialLine },
     /// Agent main process has exited.
     RunExited { exit_code: i32 },
     /// Policy applied successfully.
@@ -290,6 +302,28 @@ pub fn send_response(sock: RawFd, resp: &Response) -> Result<()> {
     send_message(sock, &bytes, &[])
 }
 
+/// [`send_response`] without blocking: `false` when the peer's socket is full.
+pub fn try_send_response(sock: RawFd, resp: &Response) -> Result<bool> {
+    let bytes = serde_json::to_vec(resp).context("failed to serialize Response")?;
+    // SAFETY: a valid buffer of `bytes.len()` bytes that outlives the call.
+    let n = unsafe {
+        libc::send(
+            sock,
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+        )
+    };
+    if n >= 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    match err.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => Ok(false),
+        _ => Err(err).context("send failed"),
+    }
+}
+
 /// Send a status. A policy that does not fit in one message is reported as an
 /// error, since the client would otherwise only see the connection close.
 pub fn send_status(sock: RawFd, status: DaemonStatus) -> Result<()> {
@@ -337,6 +371,7 @@ mod tests {
             cwd: Some("/home/agent/workspace".into()),
             cmd: vec!["python".into(), "agent.py".into()],
             env: vec![("KEY".into(), "VAL".into())],
+            denials: true,
         };
         let json = serde_json::to_string(&req).unwrap();
         let decoded: Request = serde_json::from_str(&json).unwrap();
@@ -362,6 +397,7 @@ mod tests {
             agent_id: "agent-1".into(),
             pid: 1234,
             cgroup_id: 5678,
+            denials: true,
         };
         let json = serde_json::to_string(&resp).unwrap();
         let decoded: Response = serde_json::from_str(&json).unwrap();
@@ -378,6 +414,52 @@ mod tests {
         let json = serde_json::to_string(&resp).unwrap();
         let decoded: Response = serde_json::from_str(&json).unwrap();
         assert_eq!(resp, decoded);
+    }
+
+    /// A new `rk` with an old sensor, and the reverse, still run agents; `rk`
+    /// then knows that no denials will come.
+    #[test]
+    fn run_protocol_compatible_without_denials() {
+        #[derive(Debug, Deserialize)]
+        enum OldRequest {
+            Run { profile: String, cmd: Vec<String> },
+        }
+        #[derive(Debug, Deserialize)]
+        enum OldResponse {
+            RunStarted { agent_id: String },
+        }
+
+        let old = r#"{"Run":{"profile":"p","session":null,"max_runtime_secs":null,
+                      "cwd":null,"cmd":["true"],"env":[]}}"#;
+        let Request::Run { denials, .. } = serde_json::from_str(old).unwrap() else {
+            panic!("not a Run");
+        };
+        assert!(!denials, "nobody asked for denials");
+        let old = r#"{"RunStarted":{"agent_id":"a","pid":1,"cgroup_id":2}}"#;
+        let Response::RunStarted { denials, .. } = serde_json::from_str(old).unwrap() else {
+            panic!("not a RunStarted");
+        };
+        assert!(!denials, "an old sensor confirmed denials");
+
+        let new = serde_json::to_string(&Request::Run {
+            profile: "p".into(),
+            session: None,
+            max_runtime_secs: None,
+            cwd: None,
+            cmd: vec!["true".into()],
+            env: Vec::new(),
+            denials: true,
+        });
+        let OldRequest::Run { profile, cmd } = serde_json::from_str(&new.unwrap()).unwrap();
+        assert_eq!((profile.as_str(), cmd.len()), ("p", 1));
+        let new = serde_json::to_string(&Response::RunStarted {
+            agent_id: "a".into(),
+            pid: 1,
+            cgroup_id: 2,
+            denials: false,
+        });
+        let OldResponse::RunStarted { agent_id } = serde_json::from_str(&new.unwrap()).unwrap();
+        assert_eq!(agent_id, "a");
     }
 
     fn status_with_rules(rules: usize) -> DaemonStatus {

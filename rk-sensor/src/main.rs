@@ -806,7 +806,10 @@ fn run_daemon(opts: &RunOpts) -> Result<()> {
         let kernel_losses = Arc::new(KernelLosses(std::sync::atomic::AtomicU64::new(
             kernel_lost(&ebpf),
         )));
-        let pipeline_stats = Arc::new(consumer::PipelineStats::default());
+        let pipeline_stats = Arc::new(consumer::PipelineStats {
+            barrier: registry.drain_barrier(),
+            ..Default::default()
+        });
         let mut observer = Observer::new(
             Some(registry.clone()),
             engine.shared_audit_context(),
