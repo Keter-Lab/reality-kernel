@@ -23,6 +23,8 @@ use serde_json::{json, Value};
 
 use crate::{run_test, wait_with_deadline, TestCheck, CHILD_DEADLINE};
 
+mod denials;
+
 pub const PROBE_FLAG: &str = "--agent-probe";
 pub const SUITE_FLAG: &str = "--agent-suite";
 
@@ -50,6 +52,7 @@ const EV_EXEC: u64 = 1;
 const EV_NET_CONNECT: u64 = 3;
 const VERDICT_ALLOW: u64 = 0;
 const VERDICT_DENY: u64 = 1;
+const VERDICT_AUDIT: u64 = 2;
 
 /// Policy A. Profile `restricted` is launchable only by a uid that does not
 /// exist, so root's `rk run` must be refused.
@@ -134,6 +137,8 @@ pub fn run_probe(args: &[String]) -> i32 {
         ("paced", [addr, count, pace_us]) => probe_paced(addr, count, pace_us),
         ("hold", [ms]) => probe_hold(ms),
         ("control", [profile]) => probe_control(profile),
+        ("each", []) => denials::probe_each(),
+        ("self", []) => denials::probe_self(),
         ("learn", [addr, bin, secret]) => probe_learn(addr, bin, secret),
         ("enforced", [addr, bin, secret, unread, denied_addr, denied_bin]) => {
             probe_enforced(addr, bin, secret, unread, denied_addr, denied_bin)
@@ -405,7 +410,7 @@ fn probe_control(profile: &str) -> Result<()> {
     refused_as_governed(
         &format!("run --profile {profile}"),
         client()?
-            .run(profile, None, None, None, &cmd, &[])
+            .run(profile, None, None, None, &cmd, &[], None)
             .map(|code| format!("relaunched, exit {code}")),
     )?;
     refused_as_governed("status", client()?.status().map(|s| format!("{s:?}")))?;
@@ -1068,6 +1073,7 @@ pub fn run_suite(args: &[String], checks: &mut Vec<TestCheck>) {
     });
 
     drop(daemon);
+    denials::run(checks, Path::new(sensor));
     adoption_round_trip(checks, Path::new(sensor));
 }
 

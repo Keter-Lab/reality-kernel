@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use rk_agentd::client::{ApplyOutcome, Client};
+use denials::DenialsFile;
+use rk_agentd::client::{ApplyOutcome, Client, DenialSink};
 use rk_agentd::protocol::{AgentStatusInfo, DaemonStatus};
 use rk_policy::net::{Action, Mode};
 use rk_policy::summary::{NetworkRule, ProfileSummary};
@@ -11,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod denials;
 mod doctor;
 mod export;
 mod identity;
@@ -45,6 +47,11 @@ enum Commands {
         /// Maximum time the agent is allowed to run (e.g. 30s, 5m, 2h)
         #[arg(long, value_parser = parse_max_runtime)]
         max_runtime: Option<Duration>,
+
+        /// Write why each denied action was denied to this new file, as JSON
+        /// lines; the agent gets its path in RK_DENIALS (docs/agents.md)
+        #[arg(long, value_name = "FILE")]
+        denials: Option<PathBuf>,
 
         /// Command and arguments to execute
         #[arg(last = true, required = true)]
@@ -237,8 +244,15 @@ fn main() -> ExitCode {
             profile,
             session,
             max_runtime,
+            denials,
             cmd,
-        } => run_agent(&profile, session.as_deref(), max_runtime, &cmd),
+        } => run_agent(
+            &profile,
+            session.as_deref(),
+            max_runtime,
+            denials.as_deref(),
+            &cmd,
+        ),
         Commands::Policy { command } => match run_policy(command) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -640,6 +654,7 @@ fn run_agent(
     profile: &str,
     session: Option<&str>,
     max_runtime: Option<Duration>,
+    denials: Option<&Path>,
     cmd: &[String],
 ) -> ExitCode {
     let client = match Client::connect(None) {
@@ -650,17 +665,30 @@ fn run_agent(
         }
     };
 
-    let env = std::env::vars().collect::<Vec<_>>();
+    let mut env = std::env::vars().collect::<Vec<_>>();
+    let mut denials = match denials.map(|path| DenialsFile::create(path, &mut env)) {
+        None => None,
+        Some(Ok(file)) => Some(file),
+        Some(Err(e)) => {
+            eprintln!("rk run: {e:#}");
+            return ExitCode::FAILURE;
+        }
+    };
     let cwd_buf = std::env::current_dir().ok();
     let cwd_str = cwd_buf.as_deref().and_then(|p| p.to_str());
-    match client.run(
+    let result = client.run(
         profile,
         session,
         max_runtime.map(|duration| duration.as_secs()),
         cwd_str,
         cmd,
         &env,
-    ) {
+        denials.as_mut().map(|d| d as &mut dyn DenialSink),
+    );
+    if let Some(denials) = denials {
+        denials.remove_if_unused();
+    }
+    match result {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(e) => {
             eprintln!("rk run error: {e:#}");

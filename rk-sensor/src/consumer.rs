@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use aya::maps::{MapData, RingBuf};
 use aya::Ebpf;
+use rk_agentd::denials::DrainBarrier;
 use rk_agentd::registry::AgentRegistry;
 use tracing::{error, info};
 
@@ -75,6 +76,8 @@ pub struct PipelineStats {
     pub userspace_drops: AtomicU64,
     /// Decoder outcomes, counted by the worker.
     pub decode: DecodeStats,
+    /// Lets others wait until what is in the ring buffer now is handled.
+    pub barrier: Arc<DrainBarrier>,
 }
 
 impl PipelineStats {
@@ -85,6 +88,14 @@ impl PipelineStats {
     pub fn userspace_drops(&self) -> u64 {
         self.userspace_drops.load(Ordering::Relaxed)
     }
+}
+
+/// What the drain thread hands to the worker.
+enum Message {
+    Batch(Vec<Vec<u8>>),
+    /// Everything that was in the ring when this ticket was requested is in
+    /// the batches before it ([`DrainBarrier`]).
+    Ticket(u64),
 }
 
 /// What the worker does with each record (Phase 9: the audit observer).
@@ -190,7 +201,7 @@ impl Consumer {
         epoll_add(&epoll, ring.as_raw_fd(), 0)?;
         epoll_add(&epoll, wake.as_raw_fd(), 1)?;
 
-        let (tx, rx) = sync_channel::<Vec<Vec<u8>>>(config.channel_batches.max(1));
+        let (tx, rx) = sync_channel::<Message>(config.channel_batches.max(1));
         let timeout_ms = i32::try_from(config.poll_timeout.as_millis()).unwrap_or(i32::MAX);
 
         let drain_stats = stats.clone();
@@ -202,11 +213,12 @@ impl Consumer {
                     let n = batch.len() as u64;
                     drain_stats.drained.fetch_add(n, Ordering::Relaxed);
                     // Full or disconnected: count the loss, never block.
-                    if tx.try_send(batch).is_err() {
+                    if tx.try_send(Message::Batch(batch)).is_err() {
                         drain_stats.userspace_drops.fetch_add(n, Ordering::Relaxed);
                     }
                 };
                 let mut events = [libc::epoll_event { events: 0, u64: 0 }; 2];
+                let mut passed_on = 0;
                 loop {
                     // SAFETY: valid epoll fd and a buffer of `events.len()` entries.
                     let n = unsafe {
@@ -225,6 +237,7 @@ impl Consumer {
                     // Producers keep writing while we read: bound the final
                     // drain, or a busy host could keep it going forever.
                     let deadline = stopping.then(|| Instant::now() + STOP_DRAIN);
+                    let ticket = drain_stats.barrier.requested();
                     let mut batch = Vec::with_capacity(BATCH);
                     while let Some(item) = ring.next() {
                         batch.push(item.to_vec());
@@ -241,6 +254,10 @@ impl Consumer {
                     if stopping {
                         break;
                     }
+                    // A full channel keeps the ticket for the next round.
+                    if ticket > passed_on && tx.try_send(Message::Ticket(ticket)).is_ok() {
+                        passed_on = ticket;
+                    }
                 }
             })
             .context("spawn drain thread")?;
@@ -254,7 +271,8 @@ impl Consumer {
                 let mut stop_seen: Option<Instant> = None;
                 loop {
                     match rx.recv_timeout(tick_every) {
-                        Ok(batch) => {
+                        Ok(Message::Ticket(ticket)) => worker_stats.barrier.pass(ticket),
+                        Ok(Message::Batch(batch)) => {
                             if worker_stop.load(Ordering::Relaxed) {
                                 let since = *stop_seen.get_or_insert_with(Instant::now);
                                 if since.elapsed() >= STOP_BUDGET {

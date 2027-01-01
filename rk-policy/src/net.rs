@@ -487,6 +487,22 @@ pub struct Policy {
 }
 
 impl Policy {
+    /// What each deny rule covers: rule id -> its CIDR or path, as the policy
+    /// states it.
+    pub fn denied(&self) -> BTreeMap<u32, String> {
+        let mut denied = BTreeMap::new();
+        for p in &self.profiles {
+            for r in p.rules.iter().filter(|r| r.action == Action::Deny) {
+                // The NAT64 form of a rule has its id and comes before it.
+                denied.insert(r.id, cidr_text(r.net));
+            }
+            for r in &p.files.rules {
+                denied.insert(r.id, r.path.clone());
+            }
+        }
+        denied
+    }
+
     pub fn profile(&self, id: u32) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.id == id)
     }

@@ -2,6 +2,7 @@
 
 pub mod consumer;
 pub mod decoder;
+pub mod denial;
 pub mod identity;
 pub mod loader;
 pub mod metrics;

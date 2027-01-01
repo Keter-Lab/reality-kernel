@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 
+use crate::denials::DenialLine;
 use crate::protocol::{
     recv_response, send_request, ApplyReportData, DaemonStatus, DryRunData, Request, Response,
     DEFAULT_SOCKET_PATH, MAX_MESSAGE_SIZE,
@@ -22,6 +23,14 @@ pub struct Client {
 pub enum ApplyOutcome {
     Applied(ApplyReportData),
     DryRun(DryRunData),
+}
+
+/// Receives the denials of a run ([`Client::run`]).
+pub trait DenialSink {
+    /// The agent runs. `supported` is false when the daemon is too old to send
+    /// denials; no line follows then.
+    fn started(&mut self, supported: bool);
+    fn line(&mut self, line: &DenialLine);
 }
 
 impl Client {
@@ -69,6 +78,8 @@ impl Client {
     }
 
     /// Launch a governed agent, forward signals, and wait for its exit code.
+    /// With `denials`, its enforced denials are handed over as they arrive.
+    #[allow(clippy::too_many_arguments)]
     pub fn run(
         &self,
         profile: &str,
@@ -77,6 +88,7 @@ impl Client {
         cwd: Option<&str>,
         cmd: &[String],
         env: &[(String, String)],
+        mut denials: Option<&mut dyn DenialSink>,
     ) -> Result<i32> {
         let req = Request::Run {
             profile: profile.to_string(),
@@ -85,6 +97,7 @@ impl Client {
             cwd: cwd.map(str::to_string),
             cmd: cmd.to_vec(),
             env: env.to_vec(),
+            denials: denials.is_some(),
         };
 
         // Pass current process stdin, stdout, and stderr
@@ -93,15 +106,28 @@ impl Client {
         send_request(self.sock.as_raw_fd(), &req, &stdio_fds)?;
 
         let mut buf = vec![0u8; MAX_MESSAGE_SIZE];
-        let resp = match recv_response(self.sock.as_raw_fd(), &mut buf)? {
-            Some(r) => r,
-            None => bail!("daemon closed connection unexpectedly"),
-        };
-
-        let agent_id = match resp {
-            Response::RunStarted { agent_id, .. } => agent_id,
-            Response::Error { message } => bail!("{message}"),
-            other => bail!("unexpected daemon response: {other:?}"),
+        let agent_id = loop {
+            match recv_response(self.sock.as_raw_fd(), &mut buf)? {
+                Some(Response::RunStarted {
+                    agent_id,
+                    denials: supported,
+                    ..
+                }) => {
+                    if let Some(sink) = &mut denials {
+                        sink.started(supported);
+                    }
+                    break agent_id;
+                }
+                // The policy denied the launch itself; the error follows.
+                Some(Response::Denial { line }) => {
+                    if let Some(sink) = &mut denials {
+                        sink.line(&line);
+                    }
+                }
+                Some(Response::Error { message }) => bail!("{message}"),
+                Some(other) => bail!("unexpected daemon response: {other:?}"),
+                None => bail!("daemon closed connection unexpectedly"),
+            }
         };
 
         // Forward SIGINT and SIGTERM while waiting for exit
@@ -158,6 +184,11 @@ impl Client {
                     exited.store(true, Ordering::Relaxed);
                     let _ = signal_thread.join();
                     return Ok(exit_code);
+                }
+                Some(Response::Denial { line }) => {
+                    if let Some(sink) = &mut denials {
+                        sink.line(&line);
+                    }
                 }
                 Some(Response::Error { message }) => {
                     exited.store(true, Ordering::Relaxed);

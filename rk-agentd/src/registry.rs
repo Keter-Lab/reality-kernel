@@ -5,6 +5,7 @@ use std::os::unix::io::OwnedFd;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
+use crate::denials::{DenialQueue, DrainBarrier};
 use crate::launcher;
 use crate::protocol::{AgentStatusInfo, CapabilityStatus, DaemonStatus};
 
@@ -51,6 +52,9 @@ pub struct AgentRegistry {
     /// Bound Kubernetes containers (Phase 5b): container id -> cgroup id.
     containers: RwLock<HashMap<String, u64>>,
     timeout_events: RwLock<VecDeque<RuntimeTimeoutEvent>>,
+    /// Runs that asked for their denials: cgroup id -> queue.
+    denials: RwLock<HashMap<u64, Arc<DenialQueue>>>,
+    drain_barrier: Arc<DrainBarrier>,
 }
 
 impl AgentRegistry {
@@ -115,6 +119,29 @@ impl AgentRegistry {
                 events.pop_back();
             }
         }
+    }
+
+    pub(crate) fn watch_denials(&self, cgroup_id: u64, profile: &str) -> Arc<DenialQueue> {
+        let queue = Arc::new(DenialQueue::new(profile.to_string()));
+        self.denials
+            .write()
+            .unwrap()
+            .insert(cgroup_id, queue.clone());
+        queue
+    }
+
+    pub(crate) fn unwatch_denials(&self, cgroup_id: u64) {
+        self.denials.write().unwrap().remove(&cgroup_id);
+    }
+
+    /// Where the denials of this cgroup go, if its run asked for them.
+    pub fn denial_queue(&self, cgroup_id: u64) -> Option<Arc<DenialQueue>> {
+        self.denials.read().unwrap().get(&cgroup_id).cloned()
+    }
+
+    /// Shared with the event pipeline, which passes its tickets.
+    pub fn drain_barrier(&self) -> Arc<DrainBarrier> {
+        self.drain_barrier.clone()
     }
 
     fn retire_session(&self, cgroup_id: u64) {

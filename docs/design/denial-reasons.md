@@ -1,7 +1,8 @@
 # Design note: tell a governed run why it was denied (#139)
 
-Status: **PROPOSED**. Design review and ACCEPTED status are required before
-implementation (GOVERNANCE.md).
+Status: **ACCEPTED** (2027-01-01; the maintainer approved the three decisions
+in section 7 in [#153](https://github.com/Keter-Lab/reality-kernel/pull/153)).
+Details settled during the implementation are marked in section 7.
 Baseline: `cd16af9`.
 References: [#139](https://github.com/Keter-Lab/reality-kernel/issues/139),
 [#140](https://github.com/Keter-Lab/reality-kernel/issues/140),
@@ -54,7 +55,10 @@ run. Without the flag nothing changes.
    0600, never through a link (the rules of `rk-cli/src/safe_write.rs`). It
    sets `RK_DENIALS` to the absolute path in the agent's environment, except
    when the caller is root: the agent then runs as another user and cannot
-   read the file, which is for the supervisor only.
+   read the file, which is for the supervisor only. When nothing was started,
+   the unused file is removed, so the same command can be tried again. A
+   launch that the policy itself denied (the program is not on the exec
+   allowlist) keeps the file, with that denial in it.
 2. `Request::Run` gains an optional field asking for denials, and
    `RunStarted` one confirming it. Both have serde defaults, so old and new
    versions work together; `rk run` warns when the sensor is too old to
@@ -86,7 +90,7 @@ sensor cannot hang `rk run`. What can still be lost from the file:
 
 | Case | Result |
 |---|---|
-| The 500 ms limit is reached | The last line is `{"v":1,"complete":false}`; later denials are not in the file |
+| The 500 ms limit is reached | The denials not sent yet are counted in a `lost` line, and the last line is `{"v":1,"complete":false}`; later denials are not in the file |
 | `rk run` is killed, or the sensor restarts | No `complete` line; the file ends where it was |
 | The ring buffer or the channel overflowed | The event never reaches the sensor's worker, so the file cannot know; the audit log records the loss, as today |
 
@@ -105,8 +109,10 @@ not depend on any of this.
 {"v":1,"time":1798785521426,"pid":209,"action":"exec","target":"/usr/bin/true","profile":"agent","reason":"not_allowed","rule_id":0,"policy_gen":1}
 ```
 
-`target` is what the event holds. For a file that is only the last part of
-its path, so the rule's path in `boundary` is what makes the line useful.
+`action` is `connect`, `send`, `socket`, `tun`, `exec` or `file`. `target` is
+what the event holds. For a file that is only the last part of its path, so
+the rule's path in `boundary` is what makes the line useful; `access` lists
+what was asked of the file, with the names the audit log uses.
 
 Rule id 0 covers several cases today. `reason` separates them, using the
 fields and flags the events already have and the active policy:
@@ -121,10 +127,10 @@ fields and flags the events already have and the active policy:
 | `path_too_deep` | The 32-level path check failed closed | none |
 | `fail_closed` | Stale heartbeat or missing profile entry | none |
 
-A rule id only has meaning within its policy generation, and
-`AuditContext::describe` always uses the current policy, so right after a
-reload it can name the wrong rule (#152). When the event's generation is not
-the current one, the line has no `boundary`.
+A rule id only has meaning within its policy generation. The sensor looks it
+up in the policy of the event's generation, and knows the current one and the
+one before it (#152). When the event is older than that, the line has no
+`boundary`.
 
 ## 5. What is safe to expose
 
@@ -142,9 +148,10 @@ rule that stopped it.
 
 `boundary` does reveal something: in a default-deny profile, probing alone
 cannot tell a deny rule from the default. `rk init` writes the policy file
-with mode 0644, so on a default install the agent can read the rule anyway;
-an operator who made that file private may object. Decision 1 in section 7
-asks about this.
+with mode 0644, so on a default install the agent can read the rule anyway,
+and it cannot act on it: the action stays denied. A hardened install with a
+private policy file may want to turn `boundary` off; there is no setting for
+that yet, and it can be added later.
 
 The file is advisory. An agent with the same uid can edit it, nothing reads
 it back, and the signed audit log stays the record. Paths come from the
@@ -162,7 +169,9 @@ criterion: `agent-denial-reasons`.
 | `denial_of_old_generation_has_no_boundary` | A reload never gives a line another rule's boundary. |
 | `run_protocol_compatible_without_denials` | Old client with new sensor, and the reverse, still run agents. |
 | `denials_file_never_follows_a_link` | An existing file or planted link is refused before launch. |
-| `vm:run_denials_reports_each_kind` | Denied connect, exec, file and raw socket are each reported. |
+| `vm:run_denials_readable_by_agent` | An agent with the caller's uid is denied, and reads why in the file `RK_DENIALS` names. |
+| `vm:run_denials_explain_refused_launch` | A program the policy refuses to start is named; a launch refused for another reason leaves no file. |
+| `vm:run_denials_reports_each_kind` | Every reason an unprivileged agent can cause is reported. |
 | `vm:run_denials_delivered_before_exit` | A process that exits right after `EPERM` always has its line and `"complete":true`, over repeated runs. |
 | `vm:run_denials_partial_file_is_marked` | At the wait limit the file ends with `"complete":false`; with `rk run` killed it has no `complete` line; the audit log has the denials both times. |
 | `vm:run_denials_flood_is_bounded` | With denials in a loop and `rk run` stopped, `--max-runtime` still fires on time, and losses are counted. |
@@ -185,12 +194,19 @@ Agreed in [#139](https://github.com/Keter-Lab/reality-kernel/issues/139#issuecom
   The 500 ms limit and the partial-file marking in section 3 are this note's
   proposal for it.
 
-Still requested:
+Approved in [#153](https://github.com/Keter-Lab/reality-kernel/pull/153):
 
-1. Approve sending `boundary`, or limit lines to `reason` and `rule_id`,
-   which the operator can look up in the audit log.
-2. Approve writing nothing for audit-mode decisions (section 5).
-3. Confirm that containers are a separate later phase.
+1. `boundary` is sent. Turning it off for an install with a private policy
+   file can come later (section 5).
+2. Nothing is written for audit-mode decisions (section 5).
+3. Containers are a separate later phase.
 
-No implementation exists yet. The timings in section 1 and the reload case in
-section 4 were measured on the current sensor.
+Settled during the implementation, after that approval:
+
+- A launch the policy denied is explained in the file; when nothing was
+  started for another reason, the unused file is removed (section 3).
+- Denials not sent when the 500 ms limit is reached are counted in a `lost`
+  line (section 3).
+- `boundary` is also known for the policy before the current one (section 4).
+
+The timings in section 1 were measured on the sensor before this change.

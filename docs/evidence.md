@@ -249,6 +249,31 @@ Only authorised callers change policy or launch a profile, and a governed worklo
 - `run_rejects_non_launchable_profile` (VM suite, every kernel)
 - `governed_agent_refused_by_control_socket` (VM suite, every kernel)
 
+### agent-denial-reasons
+
+With rk run --denials, a run learns the reason for each of its own denials before rk run exits, and nothing else about the policy; what is missing from the file is marked, and a slow reader never holds up the agent's end
+
+- `run_denials_reports_each_kind` (VM suite, every kernel)
+- `run_denials_readable_by_agent` (VM suite, every kernel)
+- `run_denials_explain_refused_launch` (VM suite, every kernel)
+- `run_denials_delivered_before_exit` (VM suite, every kernel)
+- `run_denials_only_own_run` (VM suite, every kernel)
+- `run_denials_silent_in_audit_mode` (VM suite, every kernel)
+- `run_denials_flood_is_bounded` (VM suite, every kernel)
+- `run_denials_partial_file_is_marked` (VM suite, every kernel)
+- `denial_reason_for_every_kind` (Rust test)
+- `denial_omits_policy_details` (Rust test)
+- `denial_of_old_generation_has_no_boundary` (Rust test)
+- `run_protocol_compatible_without_denials` (Rust test)
+- `denials_file_never_follows_a_link` (Rust test)
+- `denials_file_has_one_json_object_per_line` (Rust test)
+- `denials_path_reaches_only_an_agent_that_can_read_it` (Rust test)
+- `denial_queue_is_bounded_and_counts_what_it_drops` (Rust test)
+- `the_end_of_a_run_waits_for_its_last_denial` (Rust test)
+- `a_client_that_does_not_read_cannot_hold_up_the_run` (Rust test)
+- `a_failed_launch_reports_only_a_denial` (Rust test)
+- `a_ticket_needs_a_read_that_started_after_it` (Rust test)
+
 ### agent-lifecycle-session
 
 Agent exit removes binding and cgroup; events carry the session id
