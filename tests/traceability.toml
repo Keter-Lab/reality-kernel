@@ -216,6 +216,13 @@ tests = ["vm:run_denials_reports_each_kind", "vm:run_denials_readable_by_agent",
 
 [[criterion]]
 phase = "5"
+id = "agent-signals"
+text = "rk run passes Ctrl-C, SIGTERM and terminal resizes on to the agent and returns its exit code"
+tests = ["vm:run_forwards_signals", "unit:run_forwards_signals_to_the_daemon",
+         "unit:forwarded_sigint_reaches_the_group_and_sigterm_the_agent"]
+
+[[criterion]]
+phase = "5"
 id = "agent-lifecycle-session"
 text = "Agent exit removes binding and cgroup; events carry the session id"
 tests = ["vm:agent_exit_removes_binding_and_cgroup", "vm:agent_session_id_in_events"]

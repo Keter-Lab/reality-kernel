@@ -106,6 +106,10 @@ needs a human: secret files the agent read (they stay denied), interpreters
 sockets or TUN/TAP attempts, and executables it could not locate (add
 `--search DIR` for the agent's own tools). It never applies anything.
 
+Ctrl-C, `SIGTERM` and a change of the window size reach the agent as they would
+without `rk run`. If it ignores Ctrl-C, Ctrl-\ ends it at once, and so does
+closing the terminal or killing `rk run`.
+
 To limit how long an agent may run, use `--max-runtime` with a duration in seconds, minutes, or hours:
 
 ```sh
