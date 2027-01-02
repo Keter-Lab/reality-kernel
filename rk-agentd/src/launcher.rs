@@ -543,6 +543,29 @@ pub fn signal_process(pid: u32, pidfd: Option<&OwnedFd>, signal: i32) -> std::io
     Ok(())
 }
 
+/// Delivers a signal that `rk run` passes on. A terminal sends SIGINT and
+/// SIGWINCH to a whole process group, so the agent's group gets them: a shell
+/// script does not stop for a SIGINT that its current command did not get, and
+/// the program that draws the screen can be a child. Any other signal goes to
+/// the agent's main process.
+///
+/// Only for the thread that reaps `pid`: the group has that number for certain
+/// until then.
+pub fn forward_signal(
+    pid: libc::pid_t,
+    pidfd: Option<&OwnedFd>,
+    signal: i32,
+) -> std::io::Result<()> {
+    if !matches!(signal, libc::SIGINT | libc::SIGWINCH) {
+        return signal_process(pid as u32, pidfd, signal);
+    }
+    // The agent leads its own session, and so its own group (`setsid`).
+    if unsafe { libc::kill(-pid, signal) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Locate a command in `$PATH`.
 fn find_in_path(cmd: &str) -> Option<String> {
     if let Ok(path_var) = std::env::var("PATH") {
@@ -696,6 +719,50 @@ mod tests {
         child.wait().unwrap();
         let err = signal_process(pid, Some(&pidfd), libc::SIGKILL).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::ESRCH));
+    }
+
+    /// A shell whose child has started and keeps stdout open.
+    fn shell_with_child() -> std::process::Child {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+        let mut sh = std::process::Command::new("sh");
+        sh.args(["-c", "(printf r; exec sleep 30); :"])
+            .process_group(0)
+            .stdout(std::process::Stdio::piped());
+        // SAFETY: signal(2) is async-signal-safe. SIGINT is ignored if the
+        // tests run in the background.
+        unsafe {
+            sh.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            })
+        };
+        let mut sh = sh.spawn().unwrap();
+        let mut ready = [0u8; 1];
+        sh.stdout.as_mut().unwrap().read_exact(&mut ready).unwrap();
+        sh
+    }
+
+    #[test]
+    fn forwarded_sigint_reaches_the_group_and_sigterm_the_agent() {
+        use std::io::Read;
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut sh = shell_with_child();
+        let start = std::time::Instant::now();
+        forward_signal(sh.id() as libc::pid_t, None, libc::SIGINT).unwrap();
+        // End of file: the child is gone too.
+        let mut rest = Vec::new();
+        sh.stdout.as_mut().unwrap().read_to_end(&mut rest).unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+        assert_eq!(sh.wait().unwrap().signal(), Some(libc::SIGINT));
+
+        let mut sh = shell_with_child();
+        let group = -(sh.id() as libc::pid_t);
+        forward_signal(-group, None, libc::SIGTERM).unwrap();
+        assert_eq!(sh.wait().unwrap().signal(), Some(libc::SIGTERM));
+        // The child is still there, and ends with the group here.
+        assert_eq!(unsafe { libc::kill(group, libc::SIGKILL) }, 0);
     }
 
     #[test]

@@ -23,7 +23,7 @@ use crate::auth::{
 };
 use crate::cgroup::{create_agent_cgroup, kill_cgroup, open_cgroup_dir, unbind_and_remove_cgroup};
 use crate::denials::DenialSender;
-use crate::launcher::{pidfd_open, signal_process, spawn_in_cgroup};
+use crate::launcher::{forward_signal, pidfd_open, signal_process, spawn_in_cgroup};
 use crate::protocol::{
     recv_request, send_response, send_status, ApplyReportData, CapabilityStatus, DryRunData,
     Request, Response, MAX_MESSAGE_SIZE,
@@ -1089,7 +1089,7 @@ async fn handle_run(
                 if let Ok(Some((Request::Signal { signal, .. }, _))) =
                     recv_request(client_fd, &mut buf)
                 {
-                    let _ = signal_process(pid as u32, pidfd.as_deref(), signal);
+                    let _ = forward_signal(pid, pidfd.as_deref(), signal);
                 }
             }
             if poll_res > 0 && (pollfd.revents & libc::POLLHUP) != 0 {

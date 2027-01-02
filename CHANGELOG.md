@@ -74,6 +74,11 @@ and container image. The format follows
   `policy.desc`, and `policy.name` when a profile was added or removed, could
   be those of another rule. `policy.uid` and `policy.version` were right.
   (docs/audit.md)
+- `rk run` passes signals on to the agent. Resizing the terminal reaches it, so
+  full-screen agents redraw. Ctrl-C and `SIGTERM` reach it too, so it can clean
+  up and choose its exit code; before, they ended `rk run` and the agent was
+  killed with `SIGKILL`. An agent that ignores Ctrl-C therefore keeps running;
+  Ctrl-\ still ends it at once. (docs/agents.md)
 
 ### Security
 

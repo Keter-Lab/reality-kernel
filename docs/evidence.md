@@ -274,6 +274,14 @@ With rk run --denials, a run learns the reason for each of its own denials befor
 - `a_failed_launch_reports_only_a_denial` (Rust test)
 - `a_ticket_needs_a_read_that_started_after_it` (Rust test)
 
+### agent-signals
+
+rk run passes Ctrl-C, SIGTERM and terminal resizes on to the agent and returns its exit code
+
+- `run_forwards_signals` (VM suite, every kernel)
+- `run_forwards_signals_to_the_daemon` (Rust test)
+- `forwarded_sigint_reaches_the_group_and_sigterm_the_agent` (Rust test)
+
 ### agent-lifecycle-session
 
 Agent exit removes binding and cgroup; events carry the session id

@@ -1,10 +1,8 @@
 //! Client library for communicating with `rk-sensor`'s agentd socket.
 
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 
@@ -31,6 +29,82 @@ pub trait DenialSink {
     /// denials; no line follows then.
     fn started(&mut self, supported: bool);
     fn line(&mut self, line: &DenialLine);
+}
+
+/// Signals a governed run passes on to its agent. The agent has its own session,
+/// so the terminal of `rk run` does not send it any.
+const FORWARDED_SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGWINCH];
+
+/// Blocks [`FORWARDED_SIGNALS`] in the calling thread and queues them on a
+/// descriptor, until dropped. The thread that waits for the agent has to block
+/// them: in any other, SIGINT and SIGTERM would still end `rk run`, which kills
+/// the agent, and SIGWINCH would be lost.
+struct ForwardedSignals {
+    fd: OwnedFd,
+    previous: libc::sigset_t,
+}
+
+impl ForwardedSignals {
+    fn block() -> Result<Self> {
+        // SAFETY: every pointer is to a local that outlives its call, and
+        // signalfd returns a new descriptor that nothing else owns.
+        unsafe {
+            let mut mask: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut mask);
+            for signal in FORWARDED_SIGNALS {
+                // Ignored by whoever started us (a shell does that for `rk run &`
+                // in a script): blocking it would turn that into a delivery.
+                let mut action: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(signal, std::ptr::null(), &mut action);
+                if action.sa_sigaction != libc::SIG_IGN {
+                    libc::sigaddset(&mut mask, signal);
+                }
+            }
+            let fd = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error()).context("signalfd failed");
+            }
+            let fd = OwnedFd::from_raw_fd(fd);
+            let mut previous: libc::sigset_t = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut previous);
+            Ok(Self { fd, previous })
+        }
+    }
+
+    /// The next queued signal, without blocking.
+    fn next(&self) -> Option<i32> {
+        // SAFETY: the buffer is a whole signalfd_siginfo, which any bytes fill.
+        unsafe {
+            let mut info: libc::signalfd_siginfo = std::mem::zeroed();
+            let size = std::mem::size_of_val(&info);
+            let n = libc::read(self.fd.as_raw_fd(), (&raw mut info).cast(), size);
+            (n == size as isize).then_some(info.ssi_signo as i32)
+        }
+    }
+}
+
+impl Drop for ForwardedSignals {
+    fn drop(&mut self) {
+        // SAFETY: `previous` was filled in by pthread_sigmask.
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.previous, std::ptr::null_mut()) };
+    }
+}
+
+/// Waits until at least one of `fds` can be read or is closed; says which.
+fn wait_readable<const N: usize>(fds: [RawFd; N]) -> Result<[bool; N]> {
+    let mut polled = fds.map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    // SAFETY: `polled` holds N entries and outlives the call.
+    while unsafe { libc::poll(polled.as_mut_ptr(), N as libc::nfds_t, -1) } < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err).context("poll failed");
+        }
+    }
+    Ok(polled.map(|p| p.revents != 0))
 }
 
 impl Client {
@@ -106,17 +180,19 @@ impl Client {
         send_request(self.sock.as_raw_fd(), &req, &stdio_fds)?;
 
         let mut buf = vec![0u8; MAX_MESSAGE_SIZE];
-        let agent_id = loop {
+        // Until the agent runs, a signal ends `rk run` as usual.
+        let (agent_id, signals) = loop {
             match recv_response(self.sock.as_raw_fd(), &mut buf)? {
                 Some(Response::RunStarted {
                     agent_id,
                     denials: supported,
                     ..
                 }) => {
+                    let signals = ForwardedSignals::block()?;
                     if let Some(sink) = &mut denials {
                         sink.started(supported);
                     }
-                    break agent_id;
+                    break (agent_id, signals);
                 }
                 // The policy denied the launch itself; the error follows.
                 Some(Response::Denial { line }) => {
@@ -130,79 +206,31 @@ impl Client {
             }
         };
 
-        // Forward SIGINT and SIGTERM while waiting for exit
-        let raw_sock = self.sock.as_raw_fd();
-        let agent_id_for_sig = agent_id.clone();
-        let exited = Arc::new(AtomicBool::new(false));
-        let exited_clone = exited.clone();
-
-        // Install signal handler thread
-        let signal_thread = std::thread::spawn(move || {
-            unsafe {
-                // Handle signals via polling on signalfd
-                let mut mask: libc::sigset_t = std::mem::zeroed();
-                libc::sigemptyset(&mut mask);
-                libc::sigaddset(&mut mask, libc::SIGINT);
-                libc::sigaddset(&mut mask, libc::SIGTERM);
-                libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
-
-                let sfd = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
-                if sfd >= 0 {
-                    while !exited_clone.load(Ordering::Relaxed) {
-                        let mut fds = libc::pollfd {
-                            fd: sfd,
-                            events: libc::POLLIN,
-                            revents: 0,
-                        };
-                        let poll_res = libc::poll(&mut fds, 1, 100);
-                        if poll_res > 0 && (fds.revents & libc::POLLIN) != 0 {
-                            let mut fdsi: libc::signalfd_siginfo = std::mem::zeroed();
-                            let n = libc::read(
-                                sfd,
-                                &mut fdsi as *mut _ as *mut libc::c_void,
-                                std::mem::size_of::<libc::signalfd_siginfo>(),
-                            );
-                            if n > 0 {
-                                let sig = fdsi.ssi_signo as i32;
-                                let sig_req = Request::Signal {
-                                    agent_id: agent_id_for_sig.clone(),
-                                    signal: sig,
-                                };
-                                let _ = send_request(raw_sock, &sig_req, &[]);
-                            }
-                        }
-                    }
-                    libc::close(sfd);
+        // Pass signals on and wait for RunExited.
+        let sock = self.sock.as_raw_fd();
+        loop {
+            let [signalled, answered] = wait_readable([signals.fd.as_raw_fd(), sock])?;
+            if signalled {
+                if let Some(signal) = signals.next() {
+                    let agent_id = agent_id.clone();
+                    let _ = send_request(sock, &Request::Signal { agent_id, signal }, &[]);
                 }
             }
-        });
-
-        // Wait for RunExited message
-        loop {
-            match recv_response(self.sock.as_raw_fd(), &mut buf)? {
-                Some(Response::RunExited { exit_code }) => {
-                    exited.store(true, Ordering::Relaxed);
-                    let _ = signal_thread.join();
-                    return Ok(exit_code);
-                }
+            if !answered {
+                continue;
+            }
+            match recv_response(sock, &mut buf)? {
+                Some(Response::RunExited { exit_code }) => return Ok(exit_code),
                 Some(Response::Denial { line }) => {
                     if let Some(sink) = &mut denials {
                         sink.line(&line);
                     }
                 }
-                Some(Response::Error { message }) => {
-                    exited.store(true, Ordering::Relaxed);
-                    let _ = signal_thread.join();
-                    bail!("{message}");
-                }
+                Some(Response::Error { message }) => bail!("{message}"),
                 Some(other) => {
                     tracing::debug!(?other, "ignored intermediate response");
                 }
-                None => {
-                    exited.store(true, Ordering::Relaxed);
-                    let _ = signal_thread.join();
-                    bail!("connection closed by daemon before exit code received");
-                }
+                None => bail!("connection closed by daemon before exit code received"),
             }
         }
     }
@@ -276,5 +304,101 @@ impl Client {
             ),
             other => bail!("unexpected response: {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{recv_request, send_response};
+
+    /// Raises signals once the agent runs, in the thread that waits for it.
+    struct Raise(&'static [libc::c_int]);
+
+    impl DenialSink for Raise {
+        fn started(&mut self, _supported: bool) {
+            for signal in self.0 {
+                assert_eq!(unsafe { libc::raise(*signal) }, 0);
+            }
+        }
+        fn line(&mut self, _line: &DenialLine) {}
+    }
+
+    /// Runs against a daemon that ends the agent with exit code 7 after
+    /// `expected` signals; returns them in order.
+    fn run_raising(signals: &'static [libc::c_int], expected: usize) -> Vec<i32> {
+        let mut fds = [0; 2];
+        let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        let [sock, daemon] = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        // A signal that does not arrive fails the test instead of hanging it.
+        let limit = libc::timeval {
+            tv_sec: 10,
+            tv_usec: 0,
+        };
+        let rc = unsafe {
+            libc::setsockopt(
+                daemon.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                (&raw const limit).cast(),
+                std::mem::size_of_val(&limit) as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0);
+        let daemon = std::thread::spawn(move || {
+            let daemon = daemon.as_raw_fd();
+            let mut buf = vec![0u8; 4096];
+            recv_request(daemon, &mut buf).unwrap().unwrap();
+            let started = Response::RunStarted {
+                agent_id: "agent-1".into(),
+                pid: 1,
+                cgroup_id: 1,
+                denials: true,
+            };
+            send_response(daemon, &started).unwrap();
+            let mut got = Vec::new();
+            while got.len() < expected {
+                match recv_request(daemon, &mut buf).unwrap() {
+                    Some((Request::Signal { agent_id, signal }, _)) => {
+                        assert_eq!(agent_id, "agent-1");
+                        got.push(signal);
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+            send_response(daemon, &Response::RunExited { exit_code: 7 }).unwrap();
+            got
+        });
+        let code = Client { sock }
+            .run("p", None, None, None, &[], &[], Some(&mut Raise(signals)))
+            .unwrap();
+        assert_eq!(code, 7);
+        let mut got = daemon.join().unwrap();
+        got.sort_unstable();
+        got
+    }
+
+    /// One test, because the disposition of a signal belongs to the process.
+    #[test]
+    fn run_forwards_signals_to_the_daemon() {
+        let all = [libc::SIGINT, libc::SIGTERM, libc::SIGWINCH];
+        // SIGINT is ignored if the tests run in the background of a script.
+        let inherited = unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+        assert_eq!(
+            run_raising(&[libc::SIGINT, libc::SIGTERM, libc::SIGWINCH], 3),
+            all
+        );
+        // Not blocked any more: the next SIGINT ends the process again.
+        let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask) };
+        assert!(all.map(|s| unsafe { libc::sigismember(&mask, s) }) == [0; 3]);
+
+        // A signal that was ignored before stays ignored.
+        unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+        let got = run_raising(&[libc::SIGINT, libc::SIGWINCH], 1);
+        unsafe { libc::signal(libc::SIGINT, inherited) };
+        assert_eq!(got, [libc::SIGWINCH]);
     }
 }

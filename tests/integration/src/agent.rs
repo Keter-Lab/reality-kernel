@@ -136,6 +136,7 @@ pub fn run_probe(args: &[String]) -> i32 {
         ("connect", [addr, expect]) => probe_connect(addr, expect),
         ("paced", [addr, count, pace_us]) => probe_paced(addr, count, pace_us),
         ("hold", [ms]) => probe_hold(ms),
+        ("signals", []) => probe_signals(),
         ("control", [profile]) => probe_control(profile),
         ("each", []) => denials::probe_each(),
         ("self", []) => denials::probe_self(),
@@ -388,6 +389,39 @@ fn probe_hold(ms: &str) -> Result<()> {
     Ok(())
 }
 
+/// The agent and a child it forks print the signals they get. The agent ends
+/// with exit code 7 on SIGTERM.
+fn probe_signals() -> Result<()> {
+    let names = [
+        (libc::SIGINT, "SIGINT"),
+        (libc::SIGTERM, "SIGTERM"),
+        (libc::SIGWINCH, "SIGWINCH"),
+    ];
+    // SAFETY: plain calls on a local set; the probe has a single thread, so
+    // the forked child can go on as usual.
+    let (mask, pid) = unsafe {
+        let mut mask: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut mask);
+        for (signal, _) in names {
+            libc::sigaddset(&mut mask, signal);
+        }
+        libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
+        (mask, libc::fork())
+    };
+    let who = if pid == 0 { "child" } else { "agent" };
+    println!("{who} ready");
+    loop {
+        let mut signal = 0;
+        // SAFETY: both point to locals.
+        unsafe { libc::sigwait(&mask, &mut signal) };
+        let name = names.iter().find(|(n, _)| *n == signal);
+        println!("{who} {}", name.context("unknown signal")?.1);
+        if who == "agent" && signal == libc::SIGTERM {
+            std::process::exit(7);
+        }
+    }
+}
+
 /// A governed agent talks to the agentd socket directly (the kernel hooks do
 /// not classify `AF_UNIX`). Every request must be refused because the caller
 /// is governed, not merely because its uid lacks a right: `profile` is
@@ -460,6 +494,14 @@ fn rk_cmd(args: &[&str]) -> Command {
 
 fn finish(child: Child, what: &str) -> Result<Output> {
     wait_with_deadline(child, what, CHILD_DEADLINE)
+}
+
+fn signal(child: &Child, sig: i32) -> Result<()> {
+    // SAFETY: plain syscall; the child is not reaped yet, so the pid is its.
+    if unsafe { libc::kill(child.id() as i32, sig) } < 0 {
+        return Err(std::io::Error::last_os_error()).context("kill");
+    }
+    Ok(())
 }
 
 /// Runs `rk ARGS` as root and returns its output, whatever the exit status.
@@ -1053,6 +1095,41 @@ pub fn run_suite(args: &[String], checks: &mut Vec<TestCheck>) {
             "while running: listed, bound and cgroup present; after exit: {path} removed, binding {} gone, not listed",
             id.cgroup_id
         ))
+    });
+
+    run_test(checks, "run_forwards_signals", || {
+        // The limit ends the test if a signal does not arrive.
+        let args = ["run", "--profile", "agent", "--max-runtime", "10s", "--"];
+        let mut child = rk_cmd(&[&args[..], &[PROBE, PROBE_FLAG, "signals"]].concat())
+            .spawn()
+            .context("spawn agent")?;
+        let mut stdout = BufReader::new(child.stdout.take().context("agent stdout")?);
+        let mut expect = |lines: &[&str]| -> Result<()> {
+            let mut got = Vec::new();
+            for _ in lines {
+                let mut line = String::new();
+                stdout.read_line(&mut line).context("read agent output")?;
+                got.push(line.trim().to_string());
+            }
+            got.sort_unstable();
+            if got != lines {
+                bail!("expected {lines:?}, got {got:?}");
+            }
+            Ok(())
+        };
+        expect(&["agent ready", "child ready"])?;
+        signal(&child, libc::SIGWINCH)?;
+        expect(&["agent SIGWINCH", "child SIGWINCH"])?;
+        signal(&child, libc::SIGINT)?;
+        expect(&["agent SIGINT", "child SIGINT"])?;
+        signal(&child, libc::SIGTERM)?;
+        // Nothing from the child: it ends with the agent.
+        expect(&["", "agent SIGTERM"])?;
+        let out = finish(child, "signalled agent")?;
+        if out.status.code() != Some(7) {
+            bail!("expected the agent's exit code 7: {}", text(&out));
+        }
+        Ok("resize and Ctrl-C reach the agent and its child, SIGTERM the agent".into())
     });
 
     run_test(checks, "agent_session_id_in_events", || {

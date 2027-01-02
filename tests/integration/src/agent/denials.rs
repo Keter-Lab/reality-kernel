@@ -184,12 +184,6 @@ fn audited(file: &str) -> Result<usize> {
     Ok(out.stdout.iter().filter(|b| **b == b'\n').count())
 }
 
-fn signal(child: &Child, sig: i32) -> Result<()> {
-    // SAFETY: plain syscall; the child is not reaped yet, so the pid is its.
-    last_error(unsafe { libc::kill(child.id() as i32, sig) })?;
-    Ok(())
-}
-
 /// An agent that is denied in a loop until something ends it. Returns once
 /// the first denial is in `file`.
 fn start_flood(file: &str, max_runtime: &str) -> Result<Child> {
@@ -413,10 +407,15 @@ pub(super) fn run(checks: &mut Vec<TestCheck>, sensor: &Path) {
         let all = finished(&stopped, false)?;
         let lost: u64 = all.iter().filter_map(|l| l["lost"].as_u64()).sum();
         let shown = all.iter().filter(|l| l.get("reason").is_some()).count();
-        let logged = audited(&stopped)?;
-        if logged < shown + lost as usize {
-            bail!("{logged} denials in the audit log; the file has {shown} and lost {lost}");
-        }
+        // Records are written once per audit batch.
+        let mut logged = 0;
+        wait_until("audit records", Duration::from_secs(10), || {
+            logged = audited(&stopped).unwrap_or(0);
+            logged >= shown + lost as usize
+        })
+        .with_context(|| {
+            format!("{logged} denials in the audit log; the file has {shown} and lost {lost}")
+        })?;
 
         let killed = format!("{OUT}/killed.jsonl");
         let mut child = start_flood(&killed, "30s")?;
@@ -430,7 +429,6 @@ pub(super) fn run(checks: &mut Vec<TestCheck>, sensor: &Path) {
             bail!("the file of a killed `rk run` claims an end: {text}");
         }
         let found = lines(&killed)?.len();
-        // Records are written once per audit batch.
         let mut in_log = 0;
         wait_until("audit records", Duration::from_secs(10), || {
             in_log = audited(&killed).unwrap_or(0);
